@@ -5,6 +5,7 @@
 const std = @import("std");
 const runner = @import("runner");
 const native_sdk = @import("native_sdk");
+const focused_app = @import("focused.zig");
 
 pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
@@ -31,33 +32,61 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 
 // ------------------------------------------------------------------ model
 
+const FOCUSED_APP_BUFFER_SIZE = 512;
+
 pub const Msg = union(enum) {
     increment,
     decrement,
     reset,
+    getapp: native_sdk.EffectTimer,
+    pub const view_unbound = .{"getapp"};
 };
 
 pub const Model = struct {
     count: i64 = 0,
-    focouse_app: []const u8 = "test_app",
+    focused_app_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
+    focused_app_len: usize = 0,
+
+    pub fn focusedApp(model: *const Model) []const u8 {
+        return model.focused_app_buf[0..model.focused_app_len];
+    }
 };
+
+const CounterApp = native_sdk.UiApp(Model, Msg);
+const Effects = CounterApp.Effects;
+const getapp_timer_key: u64 = 1;
 
 pub fn update(model: *Model, msg: Msg) void {
     switch (msg) {
         .increment => model.count += 1,
         .decrement => model.count -= 1,
         .reset => model.count = 0,
+        .getapp => |timer| {
+            if (timer.outcome != .fired) return;
+            const result = focused_app.getFocusedAppName(&model.focused_app_buf) catch "error";
+            model.focused_app_len = result.len;
+            
+            // Optional: log the result
+            std.debug.print("Focused app: {s}\n", .{model.focusedApp()});
+        },
     }
 }
 
+pub fn init_fx(model: *Model, fx: *Effects) void {
+    _ = model;
+    fx.startTimer(.{
+        .key = getapp_timer_key,
+        .interval_ms = 500,
+        .mode = .repeating,
+        .on_fire = Effects.timerMsg(.getapp),
+    });
+}
 // ------------------------------------------------------------------- view
 
 pub const AppUi = canvas.Ui(Msg);
 pub const app_markup = @embedFile("app.native");
 
 // -------------------------------------------------------------------- app
-
-const CounterApp = native_sdk.UiApp(Model, Msg);
 
 pub fn initialModel() Model {
     return .{};
@@ -72,6 +101,7 @@ pub fn main(init: std.process.Init) !void {
         .name = "donitor",
         .scene = shell_scene,
         .canvas_label = canvas_label,
+        .init_fx = init_fx,
         .update = update,
         .markup = .{ .source = app_markup, .watch_path = "src/app.native", .io = init.io },
     });

@@ -12,5 +12,5 @@
     <button variant="primary" on-press="increment">+</button>
   </row>
   <status-bar>count: {count}</status-bar>
-  <status-bar>focused: {focouse_app}</status-bar>
+  <status-bar>focused: {focusedApp}</status-bar>
 </column>
