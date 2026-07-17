@@ -1,0 +1,94 @@
+lockfileVersion: '6.0'
+
+settings:
+  autoInstallPeers: true
+  excludeLinksFromLockfile: false
+
+devDependencies:
+  '@native-sdk/cli':
+    specifier: ^0.4.2
+    version: 0.4.2
+
+packages:
+
+  /@native-sdk/cli-darwin-arm64@0.4.2:
+    resolution: {integrity: sha512-QWP7qnKbOcVO37fcmPSGFb2vs4TZfESSueLyNxpHUQqNPYsSqpuqFqNPCImiNfjiF70prwknay4Y3/CSjP4PKA==}
+    cpu: [arm64]
+    os: [darwin]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-darwin-x64@0.4.2:
+    resolution: {integrity: sha512-mUJfh+axG4Te7Paq9amhry3D28k3eVyY9WArcBe2s8hVIcYFlD4aDRWWz6i2k14Qgh2cPFCBYjAzcRCsy6LAnw==}
+    cpu: [x64]
+    os: [darwin]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-linux-arm64-gnu@0.4.2:
+    resolution: {integrity: sha512-8YTdr/Rz3m5G2XUNnS4LKJHHL5Ain8oMe6pcjxdebCXMNr3cigOIU/7JtR5NIPzjGeORlce1ptN83q/NUPuSOw==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [glibc]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-linux-arm64-musl@0.4.2:
+    resolution: {integrity: sha512-Ioe3RzoewhWPo7YYkig0AIK+yVHbnmzge+frGpa88BXxiWZcqYfNEylylFCqqO3irAzmUXST24+orl3gUhOn+g==}
+    cpu: [arm64]
+    os: [linux]
+    libc: [musl]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-linux-x64-gnu@0.4.2:
+    resolution: {integrity: sha512-cTyPEGUWNLO0uUGFQlbJes013JXAIzv1tG3U5KQY6T1EgMrS8ksknyG2dtyi0bsf5mDnbnyeXtQSV/VGRcksSQ==}
+    cpu: [x64]
+    os: [linux]
+    libc: [glibc]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-linux-x64-musl@0.4.2:
+    resolution: {integrity: sha512-ggZa5DwK5TIlKT0S2JToi9TE8ZiiysgjN/nRBbqk/S611cD6KjzafyBwS3M7uOE4T5cS9dyTONEv2wlQHUdxcw==}
+    cpu: [x64]
+    os: [linux]
+    libc: [musl]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-win32-arm64@0.4.2:
+    resolution: {integrity: sha512-0k5R57DlIzbIHfuV6kV72Z/sQt9xO61Yu3Tqzwa+9EkyH61ZJ4qLolvxIcHutk4oqmHRkIBBui5Xe+6Bz9rHJg==}
+    cpu: [arm64]
+    os: [win32]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli-win32-x64@0.4.2:
+    resolution: {integrity: sha512-AIFsFdj5Gnfk/P054OmyIIXPOcywjV0yUdU2lAE0+gGUyeSx9nwqDH8rrQ9PYfNcg9gr/e6Kx+QaqxwiZHQEtA==}
+    cpu: [x64]
+    os: [win32]
+    requiresBuild: true
+    dev: true
+    optional: true
+
+  /@native-sdk/cli@0.4.2:
+    resolution: {integrity: sha512-aimtOwq0nB7FjpiR8lOx+HXp9x9qnvoe4btSqt5PpdIWxteMDtWQ9E/tG0mc/QuoYgLPuBxvEH5dHwvH2URN4Q==}
+    hasBin: true
+    optionalDependencies:
+      '@native-sdk/cli-darwin-arm64': 0.4.2
+      '@native-sdk/cli-darwin-x64': 0.4.2
+      '@native-sdk/cli-linux-arm64-gnu': 0.4.2
+      '@native-sdk/cli-linux-arm64-musl': 0.4.2
+      '@native-sdk/cli-linux-x64-gnu': 0.4.2
+      '@native-sdk/cli-linux-x64-musl': 0.4.2
+      '@native-sdk/cli-win32-arm64': 0.4.2
+      '@native-sdk/cli-win32-x64': 0.4.2
+    dev: true

@@ -1,0 +1,5 @@
+{
+	"devDependencies": {
+		"@native-sdk/cli": "^0.4.2"
+	}
+}
