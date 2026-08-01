@@ -1,6 +1,7 @@
 # Donitor
 
-A native-rendered Native SDK app: the view lives in `src/app.native`
+A vibe coded native-rendered Native SDK app: It will monitor your activity while using you windows desktop.
+ the view lives in `src/app.native`
 (declarative markup) and the logic in `src/main.zig` (`Model`, `Msg`,
 `update`). No WebView, no npm, no build files — the `native` CLI owns
 the build.
