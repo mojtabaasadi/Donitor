@@ -1,16 +1,72 @@
-<!-- The whole view. Embedded into the binary and hot-reloaded in dev:
-     edit this file while the app runs and the window updates without
-     losing the count. Validate with: native markup check src/app.native -->
-<column gap="12" padding="16">
-  <row gap="8" cross="center">
-    <text grow="1">Counter</text>
-    <button size="sm" variant="ghost" on-press="reset">Reset</button>
+<!-- Donitor tracker: apps this week (by total time) | sessions for the
+     selected app | a Mon–Sun bar chart of its daily totals. Embedded and
+     hot-reloaded — edit while the app runs. Validate with:
+     native markup check src/app.native -->
+<column gap="0">
+  <row height="44" padding="12" gap="10" cross="center" background="surface" label="Donitor header">
+    <text grow="1">Donitor</text>
+    <text size="sm" foreground="text_muted">focused: {focusedApp}</text>
   </row>
-  <row gap="8" main="center" cross="center" grow="1">
-    <button variant="secondary" on-press="decrement">-</button>
-    <text>{count}</text>
-    <button variant="primary" on-press="increment">+</button>
-  </row>
-  <status-bar>count: {count}</status-bar>
-  <status-bar>focused: {focusedApp}</status-bar>
+  <separator />
+  <split grow="1" value="0.32">
+    <column min-width="180" gap="8" padding="10">
+      <row gap="8" cross="center">
+        <text size="sm" foreground="text_muted" grow="1">Apps this week</text>
+        <badge variant="secondary">{appCount}</badge>
+      </row>
+      <scroll grow="1" label="App list">
+        <column>
+          <for each="appRows" key="id" as="a">
+            <list-item on-press="select_app:{a.id}" selected="{a.selected}" padding="10" gap="6" label="{a.name}">
+              <column gap="2" grow="1">
+                <text wrap="false">{a.name}</text>
+                <text size="sm" foreground="text_muted">{a.total}</text>
+              </column>
+            </list-item>
+          </for>
+          <else>
+            <panel padding="14" label="No app data yet">
+              <text size="sm" foreground="text_muted">No sessions recorded yet this week.</text>
+            </panel>
+          </else>
+        </column>
+      </scroll>
+    </column>
+    <split value="0.5">
+      <column min-width="220" gap="8" padding="10">
+        <row gap="8" cross="center">
+          <text size="sm" foreground="text_muted" grow="1">Sessions</text>
+          <badge variant="secondary">{sessionCount}</badge>
+        </row>
+        <scroll grow="1" label="Session list">
+          <column>
+            <for each="sessionRows" as="s">
+              <row padding="8" gap="10" cross="center" label="Session">
+                <text grow="1" wrap="false">{s.start}</text>
+                <text size="sm" foreground="text_muted">{s.duration}</text>
+              </row>
+            </for>
+            <else>
+              <panel padding="14" label="No sessions">
+                <text size="sm" foreground="text_muted">Pick an app to see its sessions.</text>
+              </panel>
+            </else>
+          </column>
+        </scroll>
+      </column>
+      <column min-width="220" gap="10" padding="10">
+        <text size="sm" foreground="text_muted">This week by day</text>
+        <row grow="1" gap="10">
+          <for each="dayBars" as="d">
+            <column gap="6" cross="center" width="32">
+              <spacer grow="1" />
+              <panel background="accent" width="18" height="{d.bar_height}" label="{d.label}" />
+              <text size="sm">{d.day}</text>
+            </column>
+          </for>
+        </row>
+      </column>
+    </split>
+  </split>
+  <status-bar>tracking: {focusedApp}</status-bar>
 </column>

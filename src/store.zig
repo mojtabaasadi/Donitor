@@ -26,7 +26,8 @@ const FinalizeFn = *const fn (?*Sqlite3Stmt) callconv(.c) c_int;
 const LastInsertRowidFn = *const fn (?*Sqlite3) callconv(.c) i64;
 const ErrmsgFn = *const fn (?*Sqlite3) callconv(.c) [*:0]const u8;
 const FreeFn = *const fn (?*anyopaque) callconv(.c) void;
-
+const ColumnTextFn = *const fn (?*Sqlite3Stmt, c_int) callconv(.c) ?[*:0]const u8;
+const ColumnInt64Fn = *const fn (?*Sqlite3Stmt, c_int) callconv(.c) i64;
 
 const SqliteApi = struct {
     open_v2: OpenV2Fn,
@@ -40,6 +41,8 @@ const SqliteApi = struct {
     last_insert_rowid: LastInsertRowidFn,
     errmsg: ErrmsgFn,
     free: FreeFn,
+    column_text: ColumnTextFn,
+    column_int64: ColumnInt64Fn,
 };
 // var api_once = std.once(loadApi);
 var api_loaded = false;
@@ -52,7 +55,7 @@ extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi
 extern "kernel32" fn GetProcAddress(hModule: windows.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FreeLibrary(hLibModule: windows.HMODULE) callconv(.winapi) windows.BOOL;
 extern "kernel32" fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: ?[*]u8, nSize: windows.DWORD) callconv(.winapi) windows.DWORD;
-extern "kernel32" fn CreateDirectoryA(lpPathName: [*:0]const u8, lpSecurityAttributes: ?*anyopaque) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn CreateDirectoryA(lpPathName: [*:0]const u8, lpSecurityAributes: ?*anyopaque) callconv(.winapi) windows.BOOL;
 
 
 
@@ -117,6 +120,15 @@ fn loadApi() void {
     });
     const free: FreeFn = @ptrCast(GetProcAddress(handle, "sqlite3_free") orelse {
         api_error = error.SqliteSymbolMissing;
+            return;
+    });
+    const column_text: ColumnTextFn = @ptrCast(GetProcAddress(handle, "sqlite3_column_text") orelse {
+        api_error = error.SqliteSymbolMissing;
+        return;
+    });
+
+    const column_int64: ColumnInt64Fn = @ptrCast(GetProcAddress(handle, "sqlite3_column_int64") orelse {
+        api_error = error.SqliteSymbolMissing;
         return;
     });
 
@@ -132,6 +144,8 @@ fn loadApi() void {
         .last_insert_rowid = last_insert_rowid,
         .errmsg = errmsg,
         .free = free,
+        .column_text = column_text,
+        .column_int64 = column_int64,
     };
 }
 
@@ -142,6 +156,34 @@ fn api() !SqliteApi {
     }
     if (api_error) |err| return err;
     return api_cell orelse error.SqliteDllNotFound;
+}
+
+pub const AppTotal = struct {
+    path_buf: [512]u8 = undefined,
+    path_len: usize = 0,
+    name_buf: [128]u8 = undefined,
+    name_len: usize = 0,
+    total_ms: i64 = 0,
+
+    pub fn path(self: *const AppTotal) []const u8 {
+        return self.path_buf[0..self.path_len];
+    }
+    pub fn name(self: *const AppTotal) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+};
+
+pub const SessionInfo = struct {
+    started_at_ms: i64 = 0,
+    duration_ms: i64 = 0,
+};
+
+fn copyColumnText(stmt: ?*Sqlite3Stmt, sqlite: SqliteApi, col: c_int, buf: []u8) usize {
+    const ptr = sqlite.column_text(stmt, col) orelse return 0;
+    const text = std.mem.span(ptr);
+    const len = @min(text.len, buf.len);
+    @memcpy(buf[0..len], text[0..len]);
+    return len;
 }
 
 pub const Store = struct {
@@ -253,6 +295,88 @@ pub const Store = struct {
             std.debug.print("sqlite update failed: {s}\n", .{sqlite.errmsg(self.db)});
             return error.SqliteStepFailed;
         }
+    }
+
+    /// Per-app total focused time since `since_ms`, sorted highest-first.
+    /// Returns how many rows were written into `out`.
+    pub fn weeklyAppTotals(self: *Store, since_ms: i64, out: []AppTotal) !usize {
+        const sqlite = try api();
+        const sql =
+            \\SELECT app_path, app_name, SUM(duration_ms) AS total
+            \\FROM sessions
+            \\WHERE started_at >= ?1
+            \\GROUP BY app_path
+            \\ORDER BY total DESC
+            \\LIMIT ?2
+        ;
+        var stmt: ?*Sqlite3Stmt = null;
+        var tail: ?[*:0]const u8 = null;
+        if (sqlite.prepare_v2(self.db, sql, -1, &stmt, &tail) != SQLITE_OK) {
+            std.debug.print("sqlite prepare failed: {s}\n", .{sqlite.errmsg(self.db)});
+            return error.SqlitePrepareFailed;
+        }
+        defer _ = sqlite.finalize(stmt);
+
+        if (sqlite.bind_int64(stmt, 1, since_ms) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 2, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
+
+        var count: usize = 0;
+        while (count < out.len) {
+            const rc = sqlite.step(stmt);
+            if (rc == SQLITE_DONE) break;
+            if (rc != SQLITE_ROW) {
+                std.debug.print("sqlite step failed: {s}\n", .{sqlite.errmsg(self.db)});
+                return error.SqliteStepFailed;
+            }
+            var row: AppTotal = .{};
+            row.path_len = copyColumnText(stmt, sqlite, 0, &row.path_buf);
+            row.name_len = copyColumnText(stmt, sqlite, 1, &row.name_buf);
+            row.total_ms = sqlite.column_int64(stmt, 2);
+            out[count] = row;
+            count += 1;
+        }
+        return count;
+    }
+
+    /// Sessions for one app since `since_ms`, most recent first.
+    pub fn sessionsForApp(self: *Store, app_path: []const u8, since_ms: i64, out: []SessionInfo) !usize {
+        const sqlite = try api();
+        const sql =
+            \\SELECT started_at, duration_ms
+            \\FROM sessions
+            \\WHERE app_path = ?1 AND started_at >= ?2
+            \\ORDER BY started_at DESC
+            \\LIMIT ?3
+        ;
+        var stmt: ?*Sqlite3Stmt = null;
+        var tail: ?[*:0]const u8 = null;
+        if (sqlite.prepare_v2(self.db, sql, -1, &stmt, &tail) != SQLITE_OK) {
+            std.debug.print("sqlite prepare failed: {s}\n", .{sqlite.errmsg(self.db)});
+            return error.SqlitePrepareFailed;
+        }
+        defer _ = sqlite.finalize(stmt);
+
+        var path_buf: [512]u8 = undefined;
+        const path_z = try toZ(&path_buf, app_path);
+        if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 2, since_ms) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 3, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
+
+        var count: usize = 0;
+        while (count < out.len) {
+            const rc = sqlite.step(stmt);
+            if (rc == SQLITE_DONE) break;
+            if (rc != SQLITE_ROW) {
+                std.debug.print("sqlite step failed: {s}\n", .{sqlite.errmsg(self.db)});
+                return error.SqliteStepFailed;
+            }
+            out[count] = .{
+                .started_at_ms = sqlite.column_int64(stmt, 0),
+                .duration_ms = sqlite.column_int64(stmt, 1),
+            };
+            count += 1;
+        }
+        return count;
     }
 };
 
