@@ -2,10 +2,10 @@
     .id = "dev.native_sdk.donitor",
     .name = "donitor",
     .display_name = "Donitor",
-    .description = "A counter that lives in one native window.",
+    .description = "A local Windows activity tracker.",
     .version = "0.1.0",
     .icons = .{"assets/icon.png"},
-    .platforms = .{"macos"},
+    .platforms = .{"windows"},
     .permissions = .{ "view", "command" },
     .capabilities = .{ "native_views", "gpu_surfaces" },
     .shell = .{
@@ -13,12 +13,12 @@
             .{
                 .label = "main",
                 .title = "Donitor",
-                .width = 480,
-                .height = 320,
+                .width = 920,
+                .height = 500,
                 .restore_state = false,
                 .restore_policy = "center_on_primary",
                 .views = .{
-                    .{ .label = "main-canvas", .kind = "gpu_surface", .fill = true, .role = "Counter canvas", .accessibility_label = "Counter", .gpu_backend = "metal", .gpu_pixel_format = "bgra8_unorm", .gpu_present_mode = "timer", .gpu_alpha_mode = "opaque", .gpu_color_space = "srgb", .gpu_vsync = true },
+                    .{ .label = "main-canvas", .kind = "gpu_surface", .fill = true, .role = "Activity dashboard", .accessibility_label = "Donitor activity dashboard", .gpu_backend = "software", .gpu_pixel_format = "bgra8_unorm", .gpu_present_mode = "timer", .gpu_alpha_mode = "opaque", .gpu_color_space = "srgb", .gpu_vsync = true },
                 },
             },
         },
@@ -30,5 +30,4 @@
         },
     },
     .web_engine = "system",
-    .cef = .{ .dir = "third_party/cef/macos", .auto_install = false },
 }

@@ -1,5 +1,5 @@
 //! Persists focused-app sessions in a SQLite database.
-//! Loads `sqlite3.dll` at runtime (must be on PATH or next to the exe).
+//! Loads the Windows-provided SQLite library from System32.
 
 const std = @import("std");
 const windows = std.os.windows;
@@ -44,26 +44,15 @@ const SqliteApi = struct {
     column_text: ColumnTextFn,
     column_int64: ColumnInt64Fn,
 };
-// var api_once = std.once(loadApi);
 var api_loaded = false;
 
 var api_cell: ?SqliteApi = null;
 var api_error: ?anyerror = null;
-var dll_handle: ?windows.HMODULE = null;
-
-extern "kernel32" fn LoadLibraryA(lpLibFileName: [*:0]const u8) callconv(.winapi) ?windows.HMODULE;
+extern "kernel32" fn LoadLibraryExW([*:0]const u16, ?windows.HANDLE, windows.DWORD) callconv(.winapi) ?windows.HMODULE;
 extern "kernel32" fn GetProcAddress(hModule: windows.HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?*anyopaque;
 extern "kernel32" fn FreeLibrary(hLibModule: windows.HMODULE) callconv(.winapi) windows.BOOL;
-extern "kernel32" fn GetEnvironmentVariableA(lpName: [*:0]const u8, lpBuffer: ?[*]u8, nSize: windows.DWORD) callconv(.winapi) windows.DWORD;
-extern "kernel32" fn CreateDirectoryA(lpPathName: [*:0]const u8, lpSecurityAributes: ?*anyopaque) callconv(.winapi) windows.BOOL;
-
-
-
-fn getEnvVar(name: [*:0]const u8, buf: []u8) ?[]const u8 {
-    const len = GetEnvironmentVariableA(name, buf.ptr, @intCast(buf.len));
-    if (len == 0 or len >= buf.len) return null;
-    return buf[0..len];
-}
+extern "kernel32" fn GetEnvironmentVariableW([*:0]const u16, [*]u16, windows.DWORD) callconv(.winapi) windows.DWORD;
+extern "kernel32" fn CreateDirectoryW([*:0]const u16, ?*anyopaque) callconv(.winapi) windows.BOOL;
 
 fn loadApi() void {
     
@@ -72,11 +61,14 @@ fn loadApi() void {
         return;
     }
 
-    const handle = LoadLibraryA("sqlite3.dll") orelse {
+    const system32_only = 0x00000800;
+    const handle = LoadLibraryExW(std.unicode.utf8ToUtf16LeStringLiteral("winsqlite3.dll"), null, system32_only) orelse {
         api_error = error.SqliteDllNotFound;
         return;
     };
-    dll_handle = handle;
+    defer if (api_cell == null) {
+        _ = FreeLibrary(handle);
+    };
 
     const open_v2: OpenV2Fn = @ptrCast(GetProcAddress(handle, "sqlite3_open_v2") orelse {
         api_error = error.SqliteSymbolMissing;
@@ -199,6 +191,7 @@ pub const Store = struct {
         \\  ended_at INTEGER,
         \\  duration_ms INTEGER NOT NULL DEFAULT 0
         \\);
+        \\CREATE INDEX IF NOT EXISTS sessions_app_start ON sessions (app_path, started_at);
     ;
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Store {
@@ -209,12 +202,12 @@ pub const Store = struct {
         var db: ?*Sqlite3 = null;
         const rc = sqlite.open_v2(path_z.ptr, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, null);
         if (rc != SQLITE_OK or db == null) {
-            allocator.free(path_z);
+            if (db) |handle| _ = sqlite.close(handle);
             return error.SqliteOpenFailed;
         }
 
         var store: Store = .{ .db = db.?, .path_z = path_z };
-        errdefer store.close(allocator);
+        errdefer _ = sqlite.close(store.db);
 
         try store.exec(schema);
         return store;
@@ -302,9 +295,11 @@ pub const Store = struct {
     pub fn weeklyAppTotals(self: *Store, since_ms: i64, out: []AppTotal) !usize {
         const sqlite = try api();
         const sql =
-            \\SELECT app_path, app_name, SUM(duration_ms) AS total
+            \\SELECT app_path, app_name,
+            \\       SUM(CASE WHEN started_at >= ?1 THEN duration_ms
+            \\                ELSE MIN(duration_ms, ended_at - ?1) END) AS total
             \\FROM sessions
-            \\WHERE started_at >= ?1
+            \\WHERE started_at >= ?1 OR ended_at > ?1
             \\GROUP BY app_path
             \\ORDER BY total DESC
             \\LIMIT ?2
@@ -338,13 +333,38 @@ pub const Store = struct {
         return count;
     }
 
+    /// Total time for one app overlapping a half-open time window.
+    pub fn appDurationInRange(self: *Store, app_path: []const u8, start_ms: i64, end_ms: i64) !i64 {
+        const sqlite = try api();
+        const sql =
+            \\SELECT COALESCE(SUM(MAX(0, MIN(ended_at, ?3) -
+            \\    MAX(started_at, ended_at - duration_ms, ?2))), 0)
+            \\FROM sessions
+            \\WHERE app_path = ?1 AND started_at < ?3 AND ended_at > ?2
+        ;
+        var stmt: ?*Sqlite3Stmt = null;
+        var tail: ?[*:0]const u8 = null;
+        if (sqlite.prepare_v2(self.db, sql, -1, &stmt, &tail) != SQLITE_OK) return error.SqlitePrepareFailed;
+        defer _ = sqlite.finalize(stmt);
+
+        var path_buf: [513]u8 = undefined;
+        const path_z = try toZ(&path_buf, app_path);
+        if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 2, start_ms) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 3, end_ms) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.step(stmt) != SQLITE_ROW) return error.SqliteStepFailed;
+        return sqlite.column_int64(stmt, 0);
+    }
+
     /// Sessions for one app since `since_ms`, most recent first.
     pub fn sessionsForApp(self: *Store, app_path: []const u8, since_ms: i64, out: []SessionInfo) !usize {
         const sqlite = try api();
         const sql =
-            \\SELECT started_at, duration_ms
+            \\SELECT MAX(started_at, ?2),
+            \\       CASE WHEN started_at >= ?2 THEN duration_ms
+            \\            ELSE MIN(duration_ms, ended_at - ?2) END
             \\FROM sessions
-            \\WHERE app_path = ?1 AND started_at >= ?2
+            \\WHERE app_path = ?1 AND (started_at >= ?2 OR ended_at > ?2)
             \\ORDER BY started_at DESC
             \\LIMIT ?3
         ;
@@ -356,7 +376,7 @@ pub const Store = struct {
         }
         defer _ = sqlite.finalize(stmt);
 
-        var path_buf: [512]u8 = undefined;
+        var path_buf: [513]u8 = undefined;
         const path_z = try toZ(&path_buf, app_path);
         if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK) return error.SqliteBindFailed;
         if (sqlite.bind_int64(stmt, 2, since_ms) != SQLITE_OK) return error.SqliteBindFailed;
@@ -396,26 +416,51 @@ pub fn appNameFromPath(path: []const u8) []const u8 {
 }
 
 pub fn defaultDbPath(buf: []u8) ![:0]u8 {
-    // Prefer %LOCALAPPDATA%\donitor\donitor.db, fall back to ./donitor.db
-    if (builtin.os.tag == .windows) {
-        var env_buf: [512]u8 = undefined;
-        if (getEnvVar("LOCALAPPDATA", &env_buf)) |local| {
-            var dir_buf: [512]u8 = undefined;
-            const dir_z = try std.fmt.bufPrintZ(&dir_buf, "{s}\\donitor", .{local});
-            _ = CreateDirectoryA(dir_z.ptr, null); // ignore result: fine if it already exists
-            const path = try std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}\\donitor.db", .{dir_z});
-            buf[path.len] = 0;
-            return buf[0..path.len :0];
-        }
-    }
-    const fallback = "donitor.db";
-    if (fallback.len + 1 > buf.len) return error.NameTooLong;
-    @memcpy(buf[0..fallback.len], fallback);
-    buf[fallback.len] = 0;
-    return buf[0..fallback.len :0];
+    if (builtin.os.tag != .windows) return error.UnsupportedOs;
+    var path: [1024]u16 = undefined;
+    const directory = std.unicode.utf8ToUtf16LeStringLiteral("\\donitor");
+    const filename = std.unicode.utf8ToUtf16LeStringLiteral("\\donitor.db");
+    const name = std.unicode.utf8ToUtf16LeStringLiteral("LOCALAPPDATA");
+    const len = GetEnvironmentVariableW(name, &path, path.len);
+    if (len == 0) return error.LocalAppDataUnavailable;
+    if (len + directory.len + filename.len >= path.len or buf.len == 0) return error.PathTooLong;
+
+    const dir_len = len + directory.len;
+    @memcpy(path[len..dir_len], directory);
+    path[dir_len] = 0;
+    _ = CreateDirectoryW(path[0..dir_len :0], null);
+
+    const full_len = dir_len + filename.len;
+    @memcpy(path[dir_len..full_len], filename);
+    const utf8_len = try std.unicode.utf16LeToUtf8(buf[0 .. buf.len - 1], path[0..full_len]);
+    buf[utf8_len] = 0;
+    return buf[0..utf8_len :0];
 }
 
 test "appNameFromPath strips exe" {
     try std.testing.expectEqualStrings("Code", appNameFromPath("C:\\Users\\me\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe"));
     try std.testing.expectEqualStrings("notes", appNameFromPath("/Applications/notes"));
+}
+
+test "weekly usage includes overlap and chart totals ignore the session list limit" {
+    const allocator = std.testing.allocator;
+    var store = try Store.open(allocator, ":memory:");
+    defer store.close(allocator);
+
+    try std.testing.expectError(error.SqliteOpenFailed, Store.open(allocator, "."));
+    const first = try store.startSession("editor.exe", "editor", 0);
+    try store.addDuration(first, 100, 100);
+    for (100..165) |started_at| {
+        const start: i64 = @intCast(started_at);
+        const session = try store.startSession("editor.exe", "editor", start);
+        try store.addDuration(session, 1, start + 1);
+    }
+
+    var apps: [1]AppTotal = undefined;
+    try std.testing.expectEqual(@as(usize, 1), try store.weeklyAppTotals(90, &apps));
+    try std.testing.expectEqual(@as(i64, 75), apps[0].total_ms);
+    var sessions: [60]SessionInfo = undefined;
+    try std.testing.expectEqual(sessions.len, try store.sessionsForApp("editor.exe", 90, &sessions));
+    try std.testing.expectEqual(@as(i64, 11), try store.appDurationInRange("editor.exe", 90, 101));
+    try std.testing.expectEqual(@as(i64, 64), try store.appDurationInRange("editor.exe", 101, 165));
 }

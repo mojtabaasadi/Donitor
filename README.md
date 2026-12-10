@@ -1,10 +1,12 @@
 # Donitor
 
-A vibe coded native-rendered Native SDK app: It will monitor your activity while using you windows desktop.
- the view lives in `src/app.native`
-(declarative markup) and the logic in `src/main.zig` (`Model`, `Msg`,
-`update`). No WebView, no npm, no build files — the `native` CLI owns
-the build.
+Donitor tracks foreground app time on Windows. It listens for foreground changes
+and pauses tracking after five minutes without keyboard or mouse input.
+Reports cover the last seven days, with chart totals split at local midnight.
+
+The Native SDK CLI builds the Zig application and its `src/app.native` view.
+Donitor uses the SQLite library included with Windows. The database is stored
+at `%LOCALAPPDATA%\donitor\donitor.db`.
 
 ## Commands
 
@@ -21,8 +23,5 @@ native check   # validate src/*.native markup and app.zon
 window updates within ~2s without losing model state. Parse failures
 keep the last good view.
 
-## Owning the build
-
-Need custom build logic? `native eject` writes a build.zig and
-build.zig.zon into the app — from then on the `native` verbs drive
-your files through `zig build` and never regenerate them.
+The release build uses the Windows GUI subsystem. Debug builds retain a console
+for diagnostics.

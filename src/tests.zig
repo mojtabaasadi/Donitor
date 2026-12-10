@@ -44,59 +44,50 @@ fn expectByText(widget: canvas.Widget, kind: canvas.WidgetKind, text: []const u8
     };
 }
 
-test "clicking the buttons drives the model through typed dispatch" {
+test "selecting an app dispatches through the tracker view" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var model = main.initialModel();
+    model.apps_len = 2;
+    for ([_][]const u8{ "Editor", "Browser" }, 0..) |name, index| {
+        var row: main.AppRow = .{ .id = @intCast(index), .selected = index == 0 };
+        @memcpy(row.name_buf[0..name.len], name);
+        @memcpy(row.path_buf[0..name.len], name);
+        row.name_len = name.len;
+        row.path_len = name.len;
+        model.apps[index] = row;
+    }
 
-    var tree = try buildTree(arena, &model);
-    _ = try expectByText(tree.root, .text, "0");
-    _ = try expectByText(tree.root, .status_bar, "count: 0");
-
-    // Click "+": the count increments and the view rebuilds with the
-    // new value, keeping widget ids stable.
-    const plus = try expectByText(tree.root, .button, "+");
-    main.update(&model, tree.msgForPointer(plus.id, .up).?);
-    try testing.expectEqual(@as(i64, 1), model.count);
-
-    tree = try buildTree(arena, &model);
-    _ = try expectByText(tree.root, .text, "1");
-    _ = try expectByText(tree.root, .status_bar, "count: 1");
-    try testing.expectEqual(plus.id, (try expectByText(tree.root, .button, "+")).id);
-
-    // Click "-" twice: the count goes negative.
-    const minus = try expectByText(tree.root, .button, "-");
-    main.update(&model, tree.msgForPointer(minus.id, .up).?);
-    main.update(&model, tree.msgForPointer(minus.id, .up).?);
-    try testing.expectEqual(@as(i64, -1), model.count);
-
-    // Click "Reset": back to zero.
-    tree = try buildTree(arena, &model);
-    const reset = try expectByText(tree.root, .button, "Reset");
-    main.update(&model, tree.msgForPointer(reset.id, .up).?);
-    try testing.expectEqual(@as(i64, 0), model.count);
-
-    tree = try buildTree(arena, &model);
-    _ = try expectByText(tree.root, .status_bar, "count: 0");
+    const tree = try buildTree(arena, &model);
+    _ = try expectByText(tree.root, .text, "Browser");
+    const browser = findAction(tree.root, tree, 1) orelse return error.SelectionActionNotFound;
+    main.update(&model, tree.msgForPointer(browser.id, .up).?);
+    try testing.expect(!model.apps[0].selected);
+    try testing.expect(model.apps[1].selected);
 }
 
-test "the view lays out through the canvas engine" {
+fn findAction(widget: canvas.Widget, tree: AppUi.Tree, app_id: i64) ?canvas.Widget {
+    if (tree.msgForPointer(widget.id, .up)) |message| {
+        if (message == .select_app and message.select_app == app_id) return widget;
+    }
+    for (widget.children) |child| {
+        if (findAction(child, tree, app_id)) |found| return found;
+    }
+    return null;
+}
+
+test "the tracker empty state lays out through the canvas engine" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
 
-    var model = main.initialModel();
+    const model = main.initialModel();
     const tree = try buildTree(arena_state.allocator(), &model);
 
-    var nodes: [64]canvas.WidgetLayoutNode = undefined;
-    const layout = try canvas.layoutWidgetTree(tree.root, native_sdk.geometry.RectF.init(0, 0, 480, 320), &nodes);
+    var nodes: [128]canvas.WidgetLayoutNode = undefined;
+    const layout = try canvas.layoutWidgetTree(tree.root, native_sdk.geometry.RectF.init(0, 0, 920, 500), &nodes);
     try testing.expect(layout.nodes.len > 0);
-
-    const plus = try expectByText(tree.root, .button, "+");
-    var saw_button = false;
-    for (layout.nodes) |node| {
-        if (node.widget.id == plus.id) saw_button = true;
-    }
-    try testing.expect(saw_button);
+    _ = try expectByText(tree.root, .text, "No sessions recorded in the last 7 days.");
+    _ = try expectByText(tree.root, .text, "Pick an app to see its sessions.");
 }

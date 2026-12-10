@@ -7,6 +7,7 @@ const runner = @import("runner");
 const native_sdk = @import("native_sdk");
 const focused_app = @import("focused.zig");
 const store_mod = @import("store.zig");
+const tray = @import("tray.zig");
 
 pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
@@ -14,17 +15,18 @@ const canvas = native_sdk.canvas;
 const geometry = native_sdk.geometry;
 
 const canvas_label = "main-canvas";
-const window_width: f32 = 480;
-const window_height: f32 = 320;
+const window_width: f32 = 920;
+const window_height: f32 = 500;
 const MAX_APPS = 12;
 const MAX_SESSIONS = 60;
-const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+const WEEK_MS: i64 = 7 * DAY_MS;
 const MAX_BAR_HEIGHT: f32 = 110;
 const weekday_names = [7][]const u8{ "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun" };
 
 const app_permissions = [_][]const u8{ native_sdk.security.permission_command, native_sdk.security.permission_view };
 const shell_views = [_]native_sdk.ShellView{
-    .{ .label = canvas_label, .kind = .gpu_surface, .fill = true, .role = "Counter canvas", .accessibility_label = "Counter", .gpu_backend = .metal, .gpu_pixel_format = .bgra8_unorm, .gpu_present_mode = .timer, .gpu_alpha_mode = .@"opaque", .gpu_color_space = .srgb, .gpu_vsync = true },
+    .{ .label = canvas_label, .kind = .gpu_surface, .fill = true, .role = "Activity dashboard", .accessibility_label = "Donitor activity dashboard", .gpu_backend = .software, .gpu_pixel_format = .bgra8_unorm, .gpu_present_mode = .timer, .gpu_alpha_mode = .@"opaque", .gpu_color_space = .srgb, .gpu_vsync = true },
 };
 const shell_windows = [_]native_sdk.ShellWindow{.{
     .label = "main",
@@ -39,15 +41,15 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 // ------------------------------------------------------------------ model
 
 const FOCUSED_APP_BUFFER_SIZE = 512;
-const poll_interval_ms: u64 = 10_000;
+const idle_check_ms: u64 = 1_000;
+const idle_limit_ms: u32 = 5 * 60 * 1_000;
+const max_checkpoint_gap_ms: u64 = 5_000;
 
 pub const Msg = union(enum) {
-    increment,
-    decrement,
-    reset,
-    getapp: native_sdk.EffectTimer,
+    minimize_to_tray,
+    checkpoint: native_sdk.EffectTimer,
     select_app: i64,
-    pub const view_unbound = .{"getapp"};
+    pub const view_unbound = .{"checkpoint"};
 };
 
 pub const AppRow = struct {
@@ -81,7 +83,7 @@ pub const DayBar = struct {
     total_buf: [16]u8 = undefined,
     total_len: usize = 0,
     bar_height: f32 = 4,   // renamed from `height`
-    label_buf: [16]u8 = undefined,
+    label_buf: [32]u8 = undefined,
     label_len: usize = 0,
 
     pub fn day(self: *const DayBar) []const u8 { return self.day_buf[0..self.day_len]; }
@@ -90,7 +92,6 @@ pub const DayBar = struct {
 };
 
 pub const Model = struct {
-    count: i64 = 0,
     focused_app_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
     focused_app_len: usize = 0,
 
@@ -99,8 +100,12 @@ pub const Model = struct {
     session_id: ?i64 = null,
     session_path_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
     session_path_len: usize = 0,
-    /// Wall-clock ms of the last successful poll (for duration deltas).
     last_tick_ms: i64 = 0,
+    last_checkpoint: ?u64 = null,
+    last_refresh_ms: i64 = 0,
+    refresh_pending: bool = false,
+    storage_write_failed: bool = false,
+    idle: bool = false,
     
     apps: [MAX_APPS]AppRow = undefined,
     apps_len: usize = 0,
@@ -114,7 +119,20 @@ pub const Model = struct {
     bars: [7]DayBar = undefined,
 
     pub fn focusedApp(model: *const Model) []const u8 {
-        return model.focused_app_buf[0..model.focused_app_len];
+        if (model.focused_app_len == 0) return "None";
+        return store_mod.appNameFromPath(model.focused_app_buf[0..model.focused_app_len]);
+    }
+
+    pub fn selectedApp(model: *const Model) []const u8 {
+        return store_mod.appNameFromPath(model.selectedPath());
+    }
+
+    pub fn trackingStatus(model: *const Model) []const u8 {
+        if (model.store == null) return "Storage unavailable";
+        if (model.storage_write_failed) return "Could not save sessions";
+        if (model.idle) return "Idle";
+        if (model.session_id == null) return "Waiting for a foreground app";
+        return "Saving sessions";
     }
 
     fn sessionPath(model: *const Model) []const u8 {
@@ -144,55 +162,153 @@ pub const Model = struct {
     }
 };
 
-const CounterApp = native_sdk.UiApp(Model, Msg);
-const Effects = CounterApp.Effects;
-const getapp_timer_key: u64 = 1;
+const TrackerApp = native_sdk.UiApp(Model, Msg);
+const Effects = TrackerApp.Effects;
+var foreground_model: ?*Model = null;
+var processing_foreground_event = false;
 
 const windows = std.os.windows;
+const SystemTime = extern struct {
+    year: u16,
+    month: u16,
+    weekday: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    millisecond: u16,
+};
+const epoch_diff_100ns: u64 = 116444736000000000;
 extern "kernel32" fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *windows.FILETIME) callconv(.winapi) void;
+extern "kernel32" fn FileTimeToSystemTime(*const windows.FILETIME, *SystemTime) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn SystemTimeToFileTime(*const SystemTime, *windows.FILETIME) callconv(.winapi) windows.BOOL;
+extern "kernel32" fn SystemTimeToTzSpecificLocalTimeEx(?*const anyopaque, *const SystemTime, *SystemTime) callconv(.winapi) windows.BOOL;
 
 fn nowMillisEpoch() i64 {
     var ft: windows.FILETIME = undefined;
     GetSystemTimeAsFileTime(&ft);
-    const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
-    // 100ns intervals between 1601-01-01 (FILETIME epoch) and 1970-01-01 (Unix epoch)
-    const epoch_diff_100ns: u64 = 116444736000000000;
-    const unix_100ns = ticks - epoch_diff_100ns;
-    return @intCast(unix_100ns / 10_000);
+    return fileTimeMillis(ft);
 }
 
-fn recordFocusedApp(model: *Model, app_path: []const u8, now_ms: i64) void {
-    const store = if (model.store) |*s| s else return;
+fn fileTimeMillis(ft: windows.FILETIME) i64 {
+    const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | @as(u64, ft.dwLowDateTime);
+    return @as(i64, @intCast(ticks / 10_000)) - @as(i64, @intCast(epoch_diff_100ns / 10_000));
+}
 
-    // Credit elapsed time to the session that was active since the last tick.
+fn localWallMillis(ms: i64) i64 {
+    const ticks: u64 = @intCast(ms * 10_000 + @as(i64, @intCast(epoch_diff_100ns)));
+    var file_time: windows.FILETIME = .{ .dwHighDateTime = @intCast(ticks >> 32), .dwLowDateTime = @truncate(ticks) };
+    var utc: SystemTime = undefined;
+    var local: SystemTime = undefined;
+    if (FileTimeToSystemTime(&file_time, &utc) == .FALSE or
+        SystemTimeToTzSpecificLocalTimeEx(null, &utc, &local) == .FALSE or
+        SystemTimeToFileTime(&local, &file_time) == .FALSE) return ms;
+    return fileTimeMillis(file_time);
+}
+
+fn localDayEnd(start: i64, end: i64, local_day: i64) i64 {
+    // Search UTC instants for the first instant of the next local date. The
+    // elapsed length of the local day can vary across DST transitions.
+    var low = start + 1;
+    var high = @min(end, start + 2 * DAY_MS);
+    while (low < high) {
+        const mid = low + @divFloor(high - low, 2);
+        if (@divFloor(localWallMillis(mid), DAY_MS) == local_day) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low;
+}
+
+const ForegroundSource = union(enum) {
+    checkpoint,
+    changed: ?windows.HWND,
+};
+
+fn elapsedToCredit(previous_wall: i64, wall: i64, monotonic_elapsed: u64, idle_ms: u32) i64 {
+    const elapsed = wall - previous_wall;
+    if (monotonic_elapsed > max_checkpoint_gap_ms or elapsed <= 0 or
+        @abs(elapsed - @as(i64, @intCast(monotonic_elapsed))) > 500) return 0;
+    return @max(0, elapsed - @as(i64, idle_ms -| idle_limit_ms));
+}
+
+fn trackForeground(model: *Model, source: ForegroundSource) void {
+    const tick = focused_app.tickMillis();
+    const now_ms = nowMillisEpoch();
+    const idle_ms = focused_app.idleMillis();
+    const previous_wall = model.last_tick_ms;
+    const previous_tick = model.last_checkpoint;
+    model.last_tick_ms = now_ms;
+    model.last_checkpoint = tick;
+
     if (model.session_id) |sid| {
-        if (model.last_tick_ms > 0) {
-            const elapsed = now_ms - model.last_tick_ms;
+        if (previous_tick != null and idle_ms != null) {
+            const elapsed = elapsedToCredit(previous_wall, now_ms, tick - previous_tick.?, idle_ms.?);
             if (elapsed > 0) {
-                store.addDuration(sid, elapsed, now_ms) catch |err| {
-                    std.debug.print("store addDuration failed: {s}\n", .{@errorName(err)});
+                model.store.?.addDuration(sid, elapsed, previous_wall + elapsed) catch |err| {
+                    std.log.err("Could not save focused time: {s}", .{@errorName(err)});
+                    model.storage_write_failed = true;
+                    model.session_id = null;
                 };
+            } else if (now_ms != previous_wall or tick != previous_tick.?) {
+                model.session_id = null;
             }
         }
     }
 
-    const same_app = model.session_id != null and std.mem.eql(u8, model.sessionPath(), app_path);
-    if (!same_app) {
-        const name = store_mod.appNameFromPath(app_path);
-        const sid = store.startSession(app_path, name, now_ms) catch |err| {
-            std.debug.print("store startSession failed: {s}\n", .{@errorName(err)});
+    model.idle = if (idle_ms) |ms| ms >= idle_limit_ms else false;
+    if (idle_ms == null or model.idle) {
+        model.session_id = null;
+        model.focused_app_len = 0;
+        return;
+    }
+    if (source == .checkpoint and model.session_id != null) return;
+
+    const path = (switch (source) {
+        .changed => |window| focused_app.windowPath(window, &model.focused_app_buf),
+        .checkpoint => focused_app.foregroundPath(&model.focused_app_buf),
+    }) catch {
+        model.session_id = null;
+        model.focused_app_len = 0;
+        return;
+    };
+    model.focused_app_len = path.len;
+    if (model.session_id != null and std.mem.eql(u8, model.sessionPath(), path)) return;
+
+    model.session_id = null;
+    if (model.store) |*store| {
+        const name = store_mod.appNameFromPath(path);
+        model.session_id = store.startSession(path, name, now_ms) catch |err| {
+            std.log.err("Could not start a focus session: {s}", .{@errorName(err)});
+            model.storage_write_failed = true;
             return;
         };
-        model.session_id = sid;
-        model.setSessionPath(app_path);
-        std.debug.print("session {d} started: {s}\n", .{ sid, name });
+        model.storage_write_failed = false;
+        model.refresh_pending = true;
+        model.setSessionPath(path);
     }
-
-    model.last_tick_ms = now_ms;
 }
 
+fn foregroundChanged(_: focused_app.EventHook, _: windows.DWORD, hwnd: ?windows.HWND, _: i32, _: i32, _: windows.DWORD, _: windows.DWORD) callconv(.winapi) void {
+    // Out-of-context WinEvents run on the thread that installed the hook.
+    const model = foreground_model orelse return;
+    if (processing_foreground_event) return;
+    processing_foreground_event = true;
+    defer processing_foreground_event = false;
+    trackForeground(model, .{ .changed = hwnd });
+}
+
+test "elapsed time stops at the idle boundary and ignores long or discontinuous gaps" {
+    try std.testing.expectEqual(@as(i64, 1000), elapsedToCredit(10_000, 11_000, 1000, 0));
+    try std.testing.expectEqual(@as(i64, 750), elapsedToCredit(10_000, 11_000, 1000, idle_limit_ms + 250));
+    try std.testing.expectEqual(@as(i64, 0), elapsedToCredit(10_000, 70_000, 60000, 0));
+    try std.testing.expectEqual(@as(i64, 0), elapsedToCredit(10_000, 70_000, 1000, 0));
+}
 fn formatDuration(buf: []u8, ms: i64) []const u8 {
     const total_min = @max(@divFloor(ms, 60000), 0);
+    if (total_min == 0) return std.fmt.bufPrint(buf, "{d}s", .{@max(@divFloor(ms, 1000), 0)}) catch "-";
     const h = @divFloor(total_min, 60);
     const m = @mod(total_min, 60);
     if (h > 0) return std.fmt.bufPrint(buf, "{d}h {d}m", .{ h, m }) catch "-";
@@ -200,13 +316,14 @@ fn formatDuration(buf: []u8, ms: i64) []const u8 {
 }
 
 fn weekdayIndex(ms: i64) usize {
-    const day = @divFloor(ms, 86_400_000);
+    const day = @divFloor(ms, DAY_MS);
     return @intCast(@mod(day + 3, 7)); // epoch day 0 (1970-01-01) was a Thursday
 }
 
 fn formatClock(buf: []u8, ms: i64) []const u8 {
-    const secs_of_day = @mod(@divFloor(ms, 1000), 86_400);
-    const wd = weekdayIndex(ms);
+    const local_ms = localWallMillis(ms);
+    const secs_of_day = @mod(@divFloor(local_ms, 1000), 86_400);
+    const wd = weekdayIndex(local_ms);
     const hh = @divFloor(secs_of_day, 3600);
     const mm = @divFloor(@mod(secs_of_day, 3600), 60);
     return std.fmt.bufPrint(buf, "{s} {d:0>2}:{d:0>2}", .{ weekday_names[wd], hh, mm }) catch "--:--";
@@ -275,7 +392,19 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
         row.start_len = formatClock(&row.start_buf, infos[i].started_at_ms).len;
         row.duration_len = formatDuration(&row.duration_buf, infos[i].duration_ms).len;
         model.sessions[i] = row;
-        day_totals[weekdayIndex(infos[i].started_at_ms)] += infos[i].duration_ms;
+    }
+
+    // Chart totals include every matching session, including those outside the list limit.
+    var segment_start = since_ms;
+    while (segment_start < now_ms) {
+        const local_ms = localWallMillis(segment_start);
+        const segment_end = localDayEnd(segment_start, now_ms, @divFloor(local_ms, DAY_MS));
+        const total = store.appDurationInRange(model.selectedPath(), segment_start, segment_end) catch |err| {
+            std.debug.print("appDurationInRange failed: {s}\n", .{@errorName(err)});
+            return;
+        };
+        day_totals[weekdayIndex(local_ms)] += total;
+        segment_start = segment_end;
     }
 
     var max_total: i64 = 0;
@@ -301,27 +430,16 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
 
 pub fn update(model: *Model, msg: Msg) void {
     switch (msg) {
-        .increment => model.count += 1,
-        .decrement => model.count -= 1,
-        .reset => model.count = 0,
-        .getapp => |timer| {
+        .minimize_to_tray => tray.minimize(),
+        .checkpoint => |timer| {
             if (timer.outcome != .fired) return;
-
-            const result = focused_app.getFocusedAppName(&model.focused_app_buf) catch {
-                model.focused_app_len = 0;
-                return;
-            };
-            if (std.mem.eql(u8, result, "failed") or std.mem.eql(u8, result, "error")) {
-                model.focused_app_len = 0;
-                std.debug.print("Focused app: unavailable\n", .{});
-                return;
+            trackForeground(model, .checkpoint);
+            const now_ms = model.last_tick_ms;
+            if (model.refresh_pending or @abs(now_ms - model.last_refresh_ms) >= 10_000) {
+                model.refresh_pending = false;
+                model.last_refresh_ms = now_ms;
+                refreshAppList(model, now_ms);
             }
-
-            model.focused_app_len = result.len;
-            const now_ms = nowMillisEpoch();
-            recordFocusedApp(model, result, now_ms);
-            refreshAppList(model, now_ms);
-            std.debug.print("Focused app: {s}\n", .{model.focusedApp()});
         },
         .select_app => |id| {
             if (id >= 0 and @as(usize, @intCast(id)) < model.apps_len) {
@@ -339,10 +457,10 @@ pub fn update(model: *Model, msg: Msg) void {
 pub fn init_fx(model: *Model, fx: *Effects) void {
     _ = model;
     fx.startTimer(.{
-        .key = getapp_timer_key,
-        .interval_ms = poll_interval_ms,
+        .key = 1,
+        .interval_ms = idle_check_ms,
         .mode = .repeating,
-        .on_fire = Effects.timerMsg(.getapp),
+        .on_fire = Effects.timerMsg(.checkpoint),
     });
 }
 
@@ -350,6 +468,10 @@ pub fn init_fx(model: *Model, fx: *Effects) void {
 
 pub const AppUi = canvas.Ui(Msg);
 pub const app_markup = @embedFile("app.native");
+
+fn syncWindow(_: *Model, _: canvas.WidgetLayoutTree) void {
+    tray.install();
+}
 
 // -------------------------------------------------------------------- app
 
@@ -372,19 +494,20 @@ pub fn main(init: std.process.Init) !void {
     // heap-allocates and constructs everything in place, so neither
     // ever rides the stack. Mutate `app_state.model` through the
     // pointer before running if boot state is not the default.
-    const app_state = try CounterApp.create(std.heap.page_allocator, .{
+    const app_state = try TrackerApp.create(std.heap.page_allocator, .{
         .name = "donitor",
         .scene = shell_scene,
         .canvas_label = canvas_label,
         .init_fx = init_fx,
         .update = update,
+        .sync = syncWindow,
         .markup = .{ .source = app_markup, .watch_path = "src/app.native", .io = init.io },
     });
     defer app_state.destroy();
     app_state.model = initialModel();
 
     // Open SQLite after the model is in place (create/init_fx may run first).
-    var db_path_buf: [512]u8 = undefined;
+    var db_path_buf: [4096]u8 = undefined;
     if (store_mod.defaultDbPath(&db_path_buf)) |db_path| {
         app_state.model.store = store_mod.Store.open(std.heap.page_allocator, db_path) catch |err| blk: {
             std.debug.print("sqlite open failed ({s}): {s}\n", .{ db_path, @errorName(err) });
@@ -403,17 +526,15 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    // First sample immediately so a session exists before the 10s tick.
-    {
-        if (focused_app.getFocusedAppName(&app_state.model.focused_app_buf)) |path| {
-            if (!std.mem.eql(u8, path, "failed") and !std.mem.eql(u8, path, "error")) {
-                app_state.model.focused_app_len = path.len;
-                recordFocusedApp(&app_state.model, path, nowMillisEpoch());
-                refreshAppList(&app_state.model, nowMillisEpoch());
-            }
-        } else |_| {}
+    const foreground_hook = try focused_app.watchForeground(foregroundChanged);
+    foreground_model = &app_state.model;
+    defer {
+        foreground_model = null;
+        focused_app.unwatchForeground(foreground_hook);
     }
-
+    trackForeground(&app_state.model, .checkpoint);
+    app_state.model.last_refresh_ms = app_state.model.last_tick_ms;
+    refreshAppList(&app_state.model, app_state.model.last_tick_ms);
     try runner.runWithOptions(app_state.app(), .{
         .app_name = "donitor",
         .window_title = "Donitor",
