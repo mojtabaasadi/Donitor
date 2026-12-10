@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Donitor",
+  "description": "Send the active tab URL to your local Donitor app while this browser is focused.",
+  "version": "0.1.0",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "settings.html" }
+}

@@ -91,3 +91,32 @@ test "the tracker empty state lays out through the canvas engine" {
     _ = try expectByText(tree.root, .text, "No sessions recorded in the last 7 days.");
     _ = try expectByText(tree.root, .text, "Pick an app to see its sessions.");
 }
+
+test "browser links appear only inside an expanded session" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var model = main.initialModel();
+    const url = "https://example.test/visit";
+    model.sessions_len = 2;
+    model.sessions[0] = .{ .id = 15, .has_browser_visits = true };
+    model.sessions[1] = .{ .id = 16 };
+
+    const collapsed = try buildTree(arena, &model);
+    const toggle = try expectByText(collapsed.root, .button, "Show links");
+    try testing.expect(findByText(collapsed.root, .text, url) == null);
+    main.update(&model, collapsed.msgForPointer(toggle.id, .up).?);
+    try testing.expect(model.sessions[0].expanded);
+    try testing.expect(!model.sessions[1].expanded);
+    model.visit_count = 1;
+    model.visit_rows[0] = .{ .id = 0, .url = url };
+    @memcpy(model.visit_rows[0].duration_buf[0..3], "12s");
+    model.visit_rows[0].duration_len = 3;
+    const expanded = try buildTree(arena, &model);
+    _ = try expectByText(expanded.root, .text, url);
+    _ = try expectByText(expanded.root, .text, "12s");
+    const hide = try expectByText(expanded.root, .button, "Hide links");
+    main.update(&model, expanded.msgForPointer(hide.id, .up).?);
+    const closed = try buildTree(arena, &model);
+    try testing.expect(findByText(closed.root, .text, url) == null);
+}

@@ -8,6 +8,7 @@ const native_sdk = @import("native_sdk");
 const focused_app = @import("focused.zig");
 const store_mod = @import("store.zig");
 const tray = @import("tray.zig");
+const browser_receiver = @import("browser_receiver.zig");
 
 pub const panic = std.debug.FullPanic(native_sdk.debug.capturePanic);
 
@@ -19,6 +20,7 @@ const window_width: f32 = 920;
 const window_height: f32 = 500;
 const MAX_APPS = 12;
 const MAX_SESSIONS = 60;
+const visit_page_size = 20;
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 const WEEK_MS: i64 = 7 * DAY_MS;
 const MAX_BAR_HEIGHT: f32 = 110;
@@ -48,8 +50,13 @@ const max_checkpoint_gap_ms: u64 = 5_000;
 pub const Msg = union(enum) {
     minimize_to_tray,
     checkpoint: native_sdk.EffectTimer,
+    browser_poll: native_sdk.EffectTimer,
     select_app: i64,
-    pub const view_unbound = .{"checkpoint"};
+    toggle_session: i64,
+    open_visit: i64,
+    previous_visits,
+    next_visits,
+    pub const view_unbound = .{ "checkpoint", "browser_poll" };
 };
 
 pub const AppRow = struct {
@@ -68,6 +75,9 @@ pub const AppRow = struct {
 };
 
 pub const SessionRow = struct {
+    id: i64 = 0,
+    has_browser_visits: bool = false,
+    expanded: bool = false,
     start_buf: [16]u8 = undefined,
     start_len: usize = 0,
     duration_buf: [16]u8 = undefined,
@@ -75,6 +85,20 @@ pub const SessionRow = struct {
 
     pub fn start(self: *const SessionRow) []const u8 { return self.start_buf[0..self.start_len]; }
     pub fn duration(self: *const SessionRow) []const u8 { return self.duration_buf[0..self.duration_len]; }
+    pub fn disclosure(self: *const SessionRow) []const u8 {
+        return if (self.expanded) "Hide links" else "Show links";
+    }
+};
+
+pub const VisitRow = struct {
+    id: i64,
+    url: []const u8,
+    duration_buf: [24]u8 = undefined,
+    duration_len: usize = 0,
+
+    pub fn duration(self: *const VisitRow) []const u8 {
+        return self.duration_buf[0..self.duration_len];
+    }
 };
 
 pub const DayBar = struct {
@@ -96,6 +120,9 @@ pub const Model = struct {
     focused_app_len: usize = 0,
 
     store: ?store_mod.Store = null,
+    receiver: ?browser_receiver.Receiver = null,
+    browser_port_text: [5]u8 = undefined,
+    browser_port_len: usize = 0,
     /// Active session row id in SQLite, if any.
     session_id: ?i64 = null,
     session_path_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
@@ -114,6 +141,12 @@ pub const Model = struct {
     selected_path_len: usize = 0,
 
     sessions: [MAX_SESSIONS]SessionRow = undefined,
+    expanded_session: ?i64 = null,
+    visit_offset: usize = 0,
+    visits: [visit_page_size + 1]store_mod.BrowserVisit = undefined,
+    visit_rows: [visit_page_size]VisitRow = undefined,
+    visit_count: usize = 0,
+    has_more_visits: bool = false,
     sessions_len: usize = 0,
 
     bars: [7]DayBar = undefined,
@@ -135,6 +168,14 @@ pub const Model = struct {
         return "Saving sessions";
     }
 
+    pub fn browserPort(model: *const Model) []const u8 {
+        return if (model.browser_port_len == 0) "Unavailable" else model.browser_port_text[0..model.browser_port_len];
+    }
+
+    pub fn browserToken(model: *const Model) []const u8 {
+        return if (model.receiver) |*receiver| &receiver.token else "Unavailable";
+    }
+
     fn sessionPath(model: *const Model) []const u8 {
         return model.session_path_buf[0..model.session_path_len];
     }
@@ -149,6 +190,8 @@ pub const Model = struct {
 
     pub fn appRows(model: *const Model) []const AppRow { return model.apps[0..model.apps_len]; }
     pub fn sessionRows(model: *const Model) []const SessionRow { return model.sessions[0..model.sessions_len]; }
+    pub fn visitRows(model: *const Model) []const VisitRow { return model.visit_rows[0..model.visit_count]; }
+    pub fn hasPreviousVisits(model: *const Model) bool { return model.visit_offset > 0; }
     pub fn dayBars(model: *const Model) []const DayBar { return &model.bars; }
     pub fn appCount(model: *const Model) usize { return model.apps_len; }
     pub fn sessionCount(model: *const Model) usize { return model.sessions_len; }
@@ -298,6 +341,31 @@ fn foregroundChanged(_: focused_app.EventHook, _: windows.DWORD, hwnd: ?windows.
     processing_foreground_event = true;
     defer processing_foreground_event = false;
     trackForeground(model, .{ .changed = hwnd });
+    pollBrowserReceiver(model);
+}
+
+fn pollBrowserReceiver(model: *Model) void {
+    const receiver = if (model.receiver) |*value| value else return;
+    if (model.session_id == null or model.idle) {
+        receiver.pause();
+        return;
+    }
+    receiver.pump(model.sessionPath(), model, saveBrowserEvent);
+}
+
+fn saveBrowserEvent(model: *Model, url: []const u8) bool {
+    const session_id = model.session_id orelse return false;
+    const idle = focused_app.idleMillis() orelse return false;
+    if (idle >= idle_limit_ms) return false;
+    var path: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined;
+    const foreground = focused_app.foregroundPath(&path) catch return false;
+    if (!std.ascii.eqlIgnoreCase(foreground, model.sessionPath())) return false;
+    const store = if (model.store) |*value| value else return false;
+    store.recordBrowserEvent(session_id, nowMillisEpoch(), url) catch |err| {
+        std.log.err("Could not save browser event: {s}", .{@errorName(err)});
+        return false;
+    };
+    return true;
 }
 
 test "elapsed time stops at the idle boundary and ignores long or discontinuous gaps" {
@@ -388,11 +456,16 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
     var day_totals = [_]i64{0} ** 7;
     var i: usize = 0;
     while (i < n) : (i += 1) {
-        var row: SessionRow = .{};
+        var row: SessionRow = .{
+            .id = infos[i].id,
+            .has_browser_visits = infos[i].has_browser_visits,
+            .expanded = model.expanded_session == infos[i].id,
+        };
         row.start_len = formatClock(&row.start_buf, infos[i].started_at_ms).len;
         row.duration_len = formatDuration(&row.duration_buf, infos[i].duration_ms).len;
         model.sessions[i] = row;
     }
+    refreshVisits(model, since_ms);
 
     // Chart totals include every matching session, including those outside the list limit.
     var segment_start = since_ms;
@@ -428,8 +501,62 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
     }
 }
 
+fn refreshVisits(model: *Model, since_ms: i64) void {
+    model.visit_count = 0;
+    model.has_more_visits = false;
+    const id = model.expanded_session orelse return;
+    const store = if (model.store) |*value| value else return;
+    const count = store.browserVisits(id, since_ms, model.visit_offset, &model.visits) catch |err| {
+        std.log.err("Could not read browser visits: {s}", .{@errorName(err)});
+        return;
+    };
+    model.has_more_visits = count > visit_page_size;
+    model.visit_count = @min(count, visit_page_size);
+    for (0..model.visit_count) |i| {
+        const visit = &model.visits[i];
+        var row: VisitRow = .{ .id = @intCast(i), .url = visit.url() };
+        row.duration_len = formatDuration(&row.duration_buf, visit.duration_ms).len;
+        model.visit_rows[i] = row;
+    }
+}
+
+extern "shell32" fn ShellExecuteW(?windows.HWND, [*:0]const u16, [*:0]const u16, ?[*:0]const u16, ?[*:0]const u16, i32) callconv(.winapi) isize;
+
+fn openVisit(url: []const u8) void {
+    const parsed = std.Uri.parse(url) catch return;
+    if (parsed.host == null or !(std.mem.eql(u8, parsed.scheme, "https") or
+        std.mem.eql(u8, parsed.scheme, "http"))) return;
+    const allocator = std.heap.page_allocator;
+    const wide = std.unicode.utf8ToUtf16LeAllocZ(allocator, url) catch return;
+    defer allocator.free(wide);
+    _ = ShellExecuteW(null, std.unicode.utf8ToUtf16LeStringLiteral("open"), wide.ptr, null, null, 1);
+}
+
 pub fn update(model: *Model, msg: Msg) void {
     switch (msg) {
+        .toggle_session => |id| {
+            for (model.sessions[0..model.sessions_len]) |*row| {
+                if (row.id == id and row.has_browser_visits) {
+                    model.expanded_session = if (model.expanded_session == id) null else id;
+                    model.visit_offset = 0;
+                    break;
+                }
+            }
+            for (model.sessions[0..model.sessions_len]) |*row| row.expanded = row.id == model.expanded_session;
+            refreshVisits(model, nowMillisEpoch() - WEEK_MS);
+        },
+        .previous_visits, .next_visits => {
+            if (msg == .previous_visits) {
+                model.visit_offset -|= visit_page_size;
+            } else if (model.has_more_visits) {
+                model.visit_offset += visit_page_size;
+            }
+            refreshVisits(model, nowMillisEpoch() - WEEK_MS);
+        },
+        .open_visit => |id| {
+            if (id >= 0 and @as(usize, @intCast(id)) < model.visit_count) openVisit(model.visit_rows[@intCast(id)].url);
+        },
+        .browser_poll => |timer| if (timer.outcome == .fired) pollBrowserReceiver(model),
         .minimize_to_tray => tray.minimize(),
         .checkpoint => |timer| {
             if (timer.outcome != .fired) return;
@@ -444,6 +571,8 @@ pub fn update(model: *Model, msg: Msg) void {
         .select_app => |id| {
             if (id >= 0 and @as(usize, @intCast(id)) < model.apps_len) {
                 const idx: usize = @intCast(id);
+                model.expanded_session = null;
+                model.visit_offset = 0;
                 model.setSelectedPath(model.apps[idx].path());
                 for (model.apps[0..model.apps_len], 0..) |*row, i| {
                     row.selected = (i == idx);
@@ -461,6 +590,12 @@ pub fn init_fx(model: *Model, fx: *Effects) void {
         .interval_ms = idle_check_ms,
         .mode = .repeating,
         .on_fire = Effects.timerMsg(.checkpoint),
+    });
+    fx.startTimer(.{
+        .key = 2,
+        .interval_ms = 100,
+        .mode = .repeating,
+        .on_fire = Effects.timerMsg(.browser_poll),
     });
 }
 
@@ -527,12 +662,25 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const foreground_hook = try focused_app.watchForeground(foregroundChanged);
+    if (app_state.model.store) |*store| {
+        if (store.browserToken()) |token| {
+            app_state.model.receiver = browser_receiver.Receiver.init(token) catch |err| blk: {
+                std.log.err("Browser receiver unavailable: {s}", .{@errorName(err)});
+                break :blk null;
+            };
+            if (app_state.model.receiver) |receiver| {
+                app_state.model.browser_port_len = (std.fmt.bufPrint(&app_state.model.browser_port_text, "{d}", .{receiver.port}) catch unreachable).len;
+            }
+        } else |err| std.log.err("Browser pairing unavailable: {s}", .{@errorName(err)});
+    }
+    defer if (app_state.model.receiver) |*receiver| receiver.deinit();
     foreground_model = &app_state.model;
     defer {
         foreground_model = null;
         focused_app.unwatchForeground(foreground_hook);
     }
     trackForeground(&app_state.model, .checkpoint);
+    pollBrowserReceiver(&app_state.model);
     app_state.model.last_refresh_ms = app_state.model.last_tick_ms;
     refreshAppList(&app_state.model, app_state.model.last_tick_ms);
     try runner.runWithOptions(app_state.app(), .{

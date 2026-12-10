@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Donitor pairing</title>
+  <style>
+    :root { color-scheme: light dark; font: 14px system-ui; }
+    body { margin: 16px; width: 290px; }
+    h1 { font-size: 19px; margin: 0; }
+    p { margin: 8px 0 14px; }
+    form { display: grid; gap: 8px; }
+    label { display: grid; gap: 4px; }
+    input, button { font: inherit; padding: 6px; }
+    output { min-height: 1.4em; }
+  </style>
+</head>
+<body>
+  <h1>Donitor</h1>
+  <p>Enter the receiver port and pairing token shown in Donitor.</p>
+  <form>
+    <label>Receiver port <input name="port" type="number" min="1" max="65535" required></label>
+    <label>Pairing token <input name="token" type="password" minlength="32" maxlength="32" pattern="[a-fA-F0-9]{32}" autocomplete="off" required></label>
+    <button type="submit">Save pairing</button>
+    <output aria-live="polite"></output>
+  </form>
+  <script src="settings.js"></script>
+</body>
+</html>

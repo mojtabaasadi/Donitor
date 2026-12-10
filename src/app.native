@@ -10,6 +10,10 @@
     </column>
     <button on-press="minimize_to_tray">Minimize to tray</button>
   </row>
+  <row height="28" padding="4" gap="12" cross="center" background="surface">
+    <text size="sm" foreground="text_muted">Browser receiver port {browserPort}</text>
+    <text size="sm" foreground="text_muted">Pairing token {browserToken}</text>
+  </row>
   <separator />
   <split grow="1" value="0.31">
     <column min-width="200" gap="8" padding="14">
@@ -59,11 +63,39 @@
       <separator />
       <scroll grow="1" label="Session list">
         <column>
-          <for each="sessionRows" as="s">
+          <for each="sessionRows" key="id" as="s">
             <row padding="8" gap="10" cross="center" label="Session">
               <text grow="1" wrap="false">{s.start}</text>
               <text size="sm" foreground="text_muted">{s.duration}</text>
+              <if test="{s.has_browser_visits}">
+                <button on-press="toggle_session:{s.id}">{s.disclosure}</button>
+              </if>
             </row>
+            <if test="{s.expanded}">
+              <panel padding="8" background="surface" label="Browser visits for this session">
+                <column gap="3">
+                  <for each="visitRows" key="id" as="v">
+                    <row gap="8" cross="center">
+                      <list-item grow="1" padding="5" on-press="open_visit:{v.id}" label="{v.url}">
+                        <text size="sm" wrap="false">{v.url}</text>
+                      </list-item>
+                      <text size="sm" foreground="text_muted">{v.duration}</text>
+                    </row>
+                  </for>
+                  <else>
+                    <text size="sm" foreground="text_muted">No links in this date range.</text>
+                  </else>
+                  <row gap="8">
+                    <if test="{hasPreviousVisits}">
+                      <button on-press="previous_visits">Previous links</button>
+                    </if>
+                    <if test="{has_more_visits}">
+                      <button on-press="next_visits">More links</button>
+                    </if>
+                  </row>
+                </column>
+              </panel>
+            </if>
             <separator />
           </for>
           <else>

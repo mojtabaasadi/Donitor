@@ -69,7 +69,10 @@ pub fn windowPath(window: ?HWND, buffer: []u8) ![]const u8 {
     var pid: windows.DWORD = 0;
     _ = GetWindowThreadProcessId(hwnd, &pid);
     if (pid == 0) return error.ForegroundUnavailable;
+    return processPath(pid, buffer);
+}
 
+pub fn processPath(pid: u32, buffer: []u8) ![]const u8 {
     const PROCESS_QUERY_LIMITED_INFORMATION: windows.DWORD = 0x1000;
 
     const hProcess = OpenProcess(

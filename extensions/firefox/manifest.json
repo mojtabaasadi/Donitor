@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "Donitor",
+  "description": "Send the active tab URL to your local Donitor app while Firefox is focused.",
+  "version": "0.1.0",
+  "permissions": ["tabs", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "scripts": ["background.js"] },
+  "action": { "default_popup": "settings.html" },
+  "browser_specific_settings": { "gecko": { "id": "donitor@donitor.local" } }
+}

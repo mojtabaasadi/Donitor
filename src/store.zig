@@ -18,7 +18,7 @@ const Sqlite3Stmt = opaque {};
 const OpenV2Fn = *const fn ([*:0]const u8, *?*Sqlite3, c_int, ?[*:0]const u8) callconv(.c) c_int;
 const CloseFn = *const fn (?*Sqlite3) callconv(.c) c_int;
 const ExecFn = *const fn (?*Sqlite3, [*:0]const u8, ?*anyopaque, ?*anyopaque, *?[*:0]u8) callconv(.c) c_int;
-const PrepareV2Fn = *const fn (?*Sqlite3, [*:0]const u8, c_int, *?*Sqlite3Stmt, *?[*:0]const u8) callconv(.c) c_int;
+const PrepareV2Fn = *const fn (?*Sqlite3, [*:0]const u8, c_int, *?*Sqlite3Stmt, ?*?[*:0]const u8) callconv(.c) c_int;
 const BindTextFn = *const fn (?*Sqlite3Stmt, c_int, [*:0]const u8, c_int, ?*anyopaque) callconv(.c) c_int;
 const BindInt64Fn = *const fn (?*Sqlite3Stmt, c_int, i64) callconv(.c) c_int;
 const StepFn = *const fn (?*Sqlite3Stmt) callconv(.c) c_int;
@@ -166,8 +166,20 @@ pub const AppTotal = struct {
 };
 
 pub const SessionInfo = struct {
+    id: i64 = 0,
+    has_browser_visits: bool = false,
     started_at_ms: i64 = 0,
     duration_ms: i64 = 0,
+};
+
+pub const BrowserVisit = struct {
+    url_buf: [8192]u8 = undefined,
+    url_len: usize = 0,
+    duration_ms: i64 = 0,
+
+    pub fn url(self: *const BrowserVisit) []const u8 {
+        return self.url_buf[0..self.url_len];
+    }
 };
 
 fn copyColumnText(stmt: ?*Sqlite3Stmt, sqlite: SqliteApi, col: c_int, buf: []u8) usize {
@@ -192,6 +204,15 @@ pub const Store = struct {
         \\  duration_ms INTEGER NOT NULL DEFAULT 0
         \\);
         \\CREATE INDEX IF NOT EXISTS sessions_app_start ON sessions (app_path, started_at);
+        \\CREATE TABLE IF NOT EXISTS browser_events (
+        \\  id INTEGER PRIMARY KEY,
+        \\  session_id INTEGER NOT NULL REFERENCES sessions(id),
+        \\  observed_at INTEGER NOT NULL,
+        \\  url TEXT NOT NULL
+        \\);
+        \\CREATE INDEX IF NOT EXISTS browser_events_session ON browser_events(session_id, observed_at);
+        \\CREATE TABLE IF NOT EXISTS browser_receiver_settings (id INTEGER PRIMARY KEY CHECK (id = 1), token TEXT NOT NULL);
+        \\INSERT OR IGNORE INTO browser_receiver_settings VALUES (1, lower(hex(randomblob(16))));
     ;
 
     pub fn open(allocator: std.mem.Allocator, path: []const u8) !Store {
@@ -229,6 +250,40 @@ pub const Store = struct {
             sqlite.free(msg);
         }
         if (rc != SQLITE_OK) return error.SqliteExecFailed;
+    }
+
+    pub fn browserToken(self: *Store) ![32]u8 {
+        const sqlite = try api();
+        const stmt = try self.prepare("SELECT token FROM browser_receiver_settings WHERE id = 1");
+        defer _ = sqlite.finalize(stmt);
+        if (sqlite.step(stmt) != SQLITE_ROW) return error.SqliteStepFailed;
+        var token: [32]u8 = undefined;
+        if (copyColumnText(stmt, sqlite, 0, &token) != token.len) return error.InvalidBrowserToken;
+        return token;
+    }
+
+    pub fn recordBrowserEvent(self: *Store, session_id: i64, observed_at: i64, url: []const u8) !void {
+        var url_buffer: [8193]u8 = undefined;
+        const url_z = try toZ(&url_buffer, url);
+        const sqlite = try api();
+        const stmt = try self.prepare(
+            "INSERT INTO browser_events (session_id, observed_at, url) " ++
+                "SELECT ?1, ?2, ?3 WHERE ?3 IS NOT " ++
+                "(SELECT url FROM browser_events WHERE session_id = ?1 ORDER BY id DESC LIMIT 1)",
+        );
+        defer _ = sqlite.finalize(stmt);
+        if (sqlite.bind_int64(stmt, 1, session_id) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 2, observed_at) != SQLITE_OK or
+            sqlite.bind_text(stmt, 3, url_z.ptr, @intCast(url.len), @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK)
+            return error.SqliteBindFailed;
+        if (sqlite.step(stmt) != SQLITE_DONE) return error.SqliteStepFailed;
+    }
+
+    fn prepare(self: *Store, sql: [*:0]const u8) !*Sqlite3Stmt {
+        const sqlite = try api();
+        var stmt: ?*Sqlite3Stmt = null;
+        if (sqlite.prepare_v2(self.db, sql, -1, &stmt, null) != SQLITE_OK) return error.SqlitePrepareFailed;
+        return stmt orelse error.SqlitePrepareFailed;
     }
 
     /// Start a new focused-app session; returns the new row id.
@@ -362,7 +417,8 @@ pub const Store = struct {
         const sql =
             \\SELECT MAX(started_at, ?2),
             \\       CASE WHEN started_at >= ?2 THEN duration_ms
-            \\            ELSE MIN(duration_ms, ended_at - ?2) END
+            \\            ELSE MIN(duration_ms, ended_at - ?2) END,
+            \\       id, EXISTS(SELECT 1 FROM browser_events WHERE session_id = sessions.id)
             \\FROM sessions
             \\WHERE app_path = ?1 AND (started_at >= ?2 OR ended_at > ?2)
             \\ORDER BY started_at DESC
@@ -393,8 +449,46 @@ pub const Store = struct {
             out[count] = .{
                 .started_at_ms = sqlite.column_int64(stmt, 0),
                 .duration_ms = sqlite.column_int64(stmt, 1),
+                .id = sqlite.column_int64(stmt, 2),
+                .has_browser_visits = sqlite.column_int64(stmt, 3) != 0,
             };
             count += 1;
+        }
+        return count;
+    }
+
+    pub fn browserVisits(self: *Store, session_id: i64, since_ms: i64, offset: usize, out: []BrowserVisit) !usize {
+        const sqlite = try api();
+        const stmt = try self.prepare(
+            \\WITH timeline AS (
+            \\    SELECT e.url, e.observed_at, e.id,
+            \\           LEAD(e.observed_at) OVER (ORDER BY e.observed_at, e.id) AS next_at,
+            \\           MAX(s.started_at, COALESCE(s.ended_at, s.started_at) - s.duration_ms, ?2) AS begins,
+            \\           COALESCE(s.ended_at, s.started_at) AS ends
+            \\    FROM browser_events e JOIN sessions s ON s.id = e.session_id
+            \\    WHERE e.session_id = ?1
+            \\)
+            \\SELECT url, MAX(0, MIN(COALESCE(next_at, ends), ends) - MAX(observed_at, begins))
+            \\FROM timeline
+            \\WHERE COALESCE(next_at, MAX(ends, observed_at)) >= begins
+            \\ORDER BY observed_at, id
+            \\LIMIT ?3 OFFSET ?4
+        );
+        defer _ = sqlite.finalize(stmt);
+        if (sqlite.bind_int64(stmt, 1, session_id) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 2, since_ms) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 3, @intCast(out.len)) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 4, @intCast(offset)) != SQLITE_OK) return error.SqliteBindFailed;
+        var count: usize = 0;
+        while (count < out.len) : (count += 1) {
+            switch (sqlite.step(stmt)) {
+                SQLITE_DONE => break,
+                SQLITE_ROW => {
+                    out[count].url_len = copyColumnText(stmt, sqlite, 0, &out[count].url_buf);
+                    out[count].duration_ms = sqlite.column_int64(stmt, 1);
+                },
+                else => return error.SqliteStepFailed,
+            }
         }
         return count;
     }
@@ -463,4 +557,36 @@ test "weekly usage includes overlap and chart totals ignore the session list lim
     try std.testing.expectEqual(sessions.len, try store.sessionsForApp("editor.exe", 90, &sessions));
     try std.testing.expectEqual(@as(i64, 11), try store.appDurationInRange("editor.exe", 90, 101));
     try std.testing.expectEqual(@as(i64, 64), try store.appDurationInRange("editor.exe", 101, 165));
+}
+
+test "browser events belong to sessions and repeated reports are deduplicated" {
+    var store = try Store.open(std.testing.allocator, ":memory:");
+    defer store.close(std.testing.allocator);
+    const first = try store.startSession("chrome.exe", "chrome", 1);
+    const second = try store.startSession("chrome.exe", "chrome", 2);
+    const token = try store.browserToken();
+    try std.testing.expectEqualStrings(&token, &(try store.browserToken()));
+    try store.recordBrowserEvent(first, 1, "https://example.test/one");
+    try store.recordBrowserEvent(first, 2, "https://example.test/one");
+    try store.recordBrowserEvent(first, 3, "https://example.test/two");
+    try store.recordBrowserEvent(second, 4, "https://example.test/two");
+    const sqlite = try api();
+    const statement = try store.prepare("SELECT session_id, count(*) FROM browser_events GROUP BY session_id ORDER BY session_id");
+    defer _ = sqlite.finalize(statement);
+    try std.testing.expectEqual(SQLITE_ROW, sqlite.step(statement));
+    try std.testing.expectEqual(first, sqlite.column_int64(statement, 0));
+    try std.testing.expectEqual(@as(i64, 2), sqlite.column_int64(statement, 1));
+    try std.testing.expectEqual(SQLITE_ROW, sqlite.step(statement));
+    try std.testing.expectEqual(second, sqlite.column_int64(statement, 0));
+    try std.testing.expectEqual(@as(i64, 1), sqlite.column_int64(statement, 1));
+    try std.testing.expectEqual(SQLITE_DONE, sqlite.step(statement));
+    try store.addDuration(first, 9, 10);
+    var visits: [2]BrowserVisit = undefined;
+    try std.testing.expectEqual(@as(usize, 2), try store.browserVisits(first, 2, 0, &visits));
+    try std.testing.expectEqualStrings("https://example.test/one", visits[0].url());
+    try std.testing.expectEqual(@as(i64, 1), visits[0].duration_ms);
+    try std.testing.expectEqualStrings("https://example.test/two", visits[1].url());
+    try std.testing.expectEqual(@as(i64, 7), visits[1].duration_ms);
+    try std.testing.expectEqual(@as(usize, 1), try store.browserVisits(second, 0, 0, &visits));
+    try std.testing.expectEqual(@as(i64, 0), visits[0].duration_ms);
 }
