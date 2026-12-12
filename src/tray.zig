@@ -26,10 +26,21 @@ const tray_message = 0x8000 + 51;
 const Subclass = *const fn (HWND, u32, usize, isize, usize, usize) callconv(.winapi) isize;
 var dashboard: ?HWND = null;
 var tray_visible = false;
+var hidden = false;
+var minimized = false;
+var restored = false;
 var taskbar_created: u32 = 0;
 
 extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
 extern "kernel32" fn GetModuleHandleW(?[*:0]const u16) callconv(.winapi) ?win.HMODULE;
+extern "kernel32" fn GlobalAlloc(flags: u32, size: usize) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GlobalLock(memory: *anyopaque) callconv(.winapi) ?*anyopaque;
+extern "kernel32" fn GlobalUnlock(memory: *anyopaque) callconv(.winapi) win.BOOL;
+extern "kernel32" fn GlobalFree(memory: *anyopaque) callconv(.winapi) ?*anyopaque;
+extern "user32" fn OpenClipboard(HWND) callconv(.winapi) win.BOOL;
+extern "user32" fn EmptyClipboard() callconv(.winapi) win.BOOL;
+extern "user32" fn SetClipboardData(format: u32, memory: *anyopaque) callconv(.winapi) ?*anyopaque;
+extern "user32" fn CloseClipboard() callconv(.winapi) win.BOOL;
 extern "user32" fn EnumThreadWindows(u32, *const fn (HWND, isize) callconv(.winapi) win.BOOL, isize) callconv(.winapi) win.BOOL;
 extern "user32" fn GetClassNameW(HWND, [*]u16, i32) callconv(.winapi) i32;
 extern "user32" fn LoadImageW(?win.HMODULE, *const anyopaque, u32, i32, i32, u32) callconv(.winapi) ?win.HICON;
@@ -77,20 +88,50 @@ fn notify(window: HWND, action: u32) bool {
     return Shell_NotifyIconW(action, &data) != .FALSE;
 }
 
+pub fn copyText(text: [:0]const u16) bool {
+    const window = dashboard orelse return false;
+    const memory = GlobalAlloc(0x0002, (text.len + 1) * @sizeOf(u16)) orelse return false; // GMEM_MOVEABLE
+    var transferred = false;
+    defer if (!transferred) {
+        _ = GlobalFree(memory);
+    };
+    const locked = GlobalLock(memory) orelse return false;
+    const buffer: [*]u16 = @ptrCast(@alignCast(locked));
+    @memcpy(buffer[0 .. text.len + 1], text[0 .. text.len + 1]);
+    _ = GlobalUnlock(memory);
+
+    if (OpenClipboard(window) == .FALSE) return false;
+    defer _ = CloseClipboard();
+    if (EmptyClipboard() == .FALSE) return false;
+    transferred = SetClipboardData(13, memory) != null; // CF_UNICODETEXT
+    return transferred;
+}
+
 pub fn minimize() void {
-    if (dashboard) |window| {
-        if (!hide(window)) _ = ShowWindow(window, 6); // SW_MINIMIZE
-    }
+    if (dashboard) |window| _ = PostMessageW(window, 0x0112, 0xF020, 0); // WM_SYSCOMMAND / SC_MINIMIZE
+}
+
+pub fn isHidden() bool {
+    return hidden or minimized;
+}
+
+pub fn takeRestored() bool {
+    const value = restored;
+    restored = false;
+    return value;
 }
 
 fn hide(window: HWND) bool {
     if (!tray_visible) tray_visible = notify(window, 0); // NIM_ADD
     if (!tray_visible) return false;
+    hidden = true;
     _ = ShowWindow(window, 0); // SW_HIDE
     return true;
 }
 
 fn restore(window: HWND) void {
+    hidden = false;
+    restored = true;
     _ = ShowWindow(window, 9); // SW_RESTORE
     _ = SetForegroundWindow(window);
     if (tray_visible) _ = notify(window, 2); // NIM_DELETE
@@ -116,6 +157,11 @@ fn showMenu(window: HWND) void {
 fn onMessage(window: HWND, message: u32, wparam: usize, lparam: isize, _: usize, _: usize) callconv(.winapi) isize {
     switch (message) {
         0x0112 => if ((wparam & 0xFFF0) == 0xF020 and hide(window)) return 0, // WM_SYSCOMMAND / SC_MINIMIZE
+        0x0005 => { // WM_SIZE
+            const was_minimized = minimized;
+            minimized = wparam == 1; // SIZE_MINIMIZED
+            if (was_minimized and !minimized) restored = true;
+        },
         tray_message => {
             switch (lparam) {
                 0x0202 => restore(window), // WM_LBUTTONUP
@@ -127,6 +173,9 @@ fn onMessage(window: HWND, message: u32, wparam: usize, lparam: isize, _: usize,
         0x0082 => { // WM_NCDESTROY
             if (tray_visible) _ = notify(window, 2);
             tray_visible = false;
+            hidden = false;
+            minimized = false;
+            restored = false;
             dashboard = null;
             _ = RemoveWindowSubclass(window, onMessage, 1);
         },

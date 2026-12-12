@@ -204,6 +204,9 @@ pub const Store = struct {
         \\  duration_ms INTEGER NOT NULL DEFAULT 0
         \\);
         \\CREATE INDEX IF NOT EXISTS sessions_app_start ON sessions (app_path, started_at);
+        \\CREATE INDEX IF NOT EXISTS sessions_start ON sessions (started_at);
+        \\CREATE INDEX IF NOT EXISTS sessions_end ON sessions (ended_at);
+        \\CREATE INDEX IF NOT EXISTS sessions_app_end ON sessions (app_path, ended_at);
         \\CREATE TABLE IF NOT EXISTS browser_events (
         \\  id INTEGER PRIMARY KEY,
         \\  session_id INTEGER NOT NULL REFERENCES sessions(id),
@@ -316,12 +319,12 @@ pub const Store = struct {
         return sqlite.last_insert_rowid(self.db);
     }
 
-    /// Add elapsed time to an open session and refresh `ended_at`.
-    pub fn addDuration(self: *Store, session_id: i64, duration_ms: i64, ended_at_ms: i64) !void {
+    /// Save an absolute checkpoint so retrying the same write cannot double-count time.
+    pub fn saveCheckpoint(self: *Store, session_id: i64, duration_ms: i64, ended_at_ms: i64) !void {
         const sqlite = try api();
         const sql =
             \\UPDATE sessions
-            \\SET duration_ms = duration_ms + ?1,
+            \\SET duration_ms = ?1,
             \\    ended_at = ?2
             \\WHERE id = ?3
         ;
@@ -347,17 +350,21 @@ pub const Store = struct {
 
     /// Per-app total focused time since `since_ms`, sorted highest-first.
     /// Returns how many rows were written into `out`.
-    pub fn weeklyAppTotals(self: *Store, since_ms: i64, out: []AppTotal) !usize {
+    pub fn weeklyAppTotals(self: *Store, since_ms: i64, until_ms: i64, out: []AppTotal) !usize {
         const sqlite = try api();
         const sql =
-            \\SELECT app_path, app_name,
-            \\       SUM(CASE WHEN started_at >= ?1 THEN duration_ms
-            \\                ELSE MIN(duration_ms, ended_at - ?1) END) AS total
-            \\FROM sessions
-            \\WHERE started_at >= ?1 OR ended_at > ?1
+            \\WITH recent AS (
+            \\    SELECT app_path, app_name, started_at, ended_at, duration_ms
+            \\    FROM sessions WHERE started_at >= ?1 AND started_at <= ?2
+            \\    UNION ALL
+            \\    SELECT app_path, app_name, started_at, ended_at, duration_ms
+            \\    FROM sessions WHERE ended_at > ?1 AND started_at < ?1
+            \\)
+            \\SELECT app_path, app_name, SUM(MIN(duration_ms, MAX(0, MIN(COALESCE(ended_at, started_at), ?2) - MAX(started_at, ?1)))) AS total
+            \\FROM recent
             \\GROUP BY app_path
             \\ORDER BY total DESC
-            \\LIMIT ?2
+            \\LIMIT ?3
         ;
         var stmt: ?*Sqlite3Stmt = null;
         var tail: ?[*:0]const u8 = null;
@@ -368,7 +375,7 @@ pub const Store = struct {
         defer _ = sqlite.finalize(stmt);
 
         if (sqlite.bind_int64(stmt, 1, since_ms) != SQLITE_OK) return error.SqliteBindFailed;
-        if (sqlite.bind_int64(stmt, 2, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 2, until_ms) != SQLITE_OK or sqlite.bind_int64(stmt, 3, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
 
         var count: usize = 0;
         while (count < out.len) {
@@ -388,41 +395,66 @@ pub const Store = struct {
         return count;
     }
 
-    /// Total time for one app overlapping a half-open time window.
-    pub fn appDurationInRange(self: *Store, app_path: []const u8, start_ms: i64, end_ms: i64) !i64 {
+    pub const ReportRange = struct {
+        start_ms: i64,
+        end_ms: i64,
+        total_ms: i64 = 0,
+    };
+
+    /// Fill totals for contiguous, chronological ranges using one pass over overlapping sessions.
+    pub fn appDurationsInRanges(self: *Store, app_path: []const u8, ranges: []ReportRange) !void {
+        if (ranges.len == 0) return;
         const sqlite = try api();
-        const sql =
-            \\SELECT COALESCE(SUM(MAX(0, MIN(ended_at, ?3) -
-            \\    MAX(started_at, ended_at - duration_ms, ?2))), 0)
+        const stmt = try self.prepare(
+            \\SELECT MAX(started_at, ended_at - duration_ms), ended_at
             \\FROM sessions
-            \\WHERE app_path = ?1 AND started_at < ?3 AND ended_at > ?2
-        ;
-        var stmt: ?*Sqlite3Stmt = null;
-        var tail: ?[*:0]const u8 = null;
-        if (sqlite.prepare_v2(self.db, sql, -1, &stmt, &tail) != SQLITE_OK) return error.SqlitePrepareFailed;
+            \\WHERE app_path = ?1 AND started_at >= ?2 AND started_at < ?3 AND ended_at > ?2
+            \\UNION ALL
+            \\SELECT MAX(started_at, ended_at - duration_ms), ended_at
+            \\FROM sessions
+            \\WHERE app_path = ?1 AND ended_at > ?2 AND started_at < ?2
+        );
         defer _ = sqlite.finalize(stmt);
 
         var path_buf: [513]u8 = undefined;
         const path_z = try toZ(&path_buf, app_path);
-        if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK) return error.SqliteBindFailed;
-        if (sqlite.bind_int64(stmt, 2, start_ms) != SQLITE_OK) return error.SqliteBindFailed;
-        if (sqlite.bind_int64(stmt, 3, end_ms) != SQLITE_OK) return error.SqliteBindFailed;
-        if (sqlite.step(stmt) != SQLITE_ROW) return error.SqliteStepFailed;
-        return sqlite.column_int64(stmt, 0);
+        if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 2, ranges[0].start_ms) != SQLITE_OK or
+            sqlite.bind_int64(stmt, 3, ranges[ranges.len - 1].end_ms) != SQLITE_OK) return error.SqliteBindFailed;
+
+        for (ranges) |*range| range.total_ms = 0;
+        while (true) {
+            switch (sqlite.step(stmt)) {
+                SQLITE_DONE => return,
+                SQLITE_ROW => {
+                    const start_ms = sqlite.column_int64(stmt, 0);
+                    const end_ms = sqlite.column_int64(stmt, 1);
+                    for (ranges) |*range| {
+                        range.total_ms += @max(0, @min(end_ms, range.end_ms) - @max(start_ms, range.start_ms));
+                    }
+                },
+                else => return error.SqliteStepFailed,
+            }
+        }
     }
 
     /// Sessions for one app since `since_ms`, most recent first.
-    pub fn sessionsForApp(self: *Store, app_path: []const u8, since_ms: i64, out: []SessionInfo) !usize {
+    pub fn sessionsForApp(self: *Store, app_path: []const u8, since_ms: i64, until_ms: i64, out: []SessionInfo) !usize {
         const sqlite = try api();
         const sql =
+            \\WITH recent AS (
+            \\    SELECT id, started_at, ended_at, duration_ms
+            \\    FROM sessions WHERE app_path = ?1 AND started_at >= ?2 AND started_at <= ?3
+            \\    UNION ALL
+            \\    SELECT id, started_at, ended_at, duration_ms
+            \\    FROM sessions WHERE app_path = ?1 AND ended_at > ?2 AND started_at < ?2
+            \\)
             \\SELECT MAX(started_at, ?2),
-            \\       CASE WHEN started_at >= ?2 THEN duration_ms
-            \\            ELSE MIN(duration_ms, ended_at - ?2) END,
-            \\       id, EXISTS(SELECT 1 FROM browser_events WHERE session_id = sessions.id)
-            \\FROM sessions
-            \\WHERE app_path = ?1 AND (started_at >= ?2 OR ended_at > ?2)
-            \\ORDER BY started_at DESC
-            \\LIMIT ?3
+            \\       MIN(duration_ms, MAX(0, MIN(COALESCE(ended_at, started_at), ?3) - MAX(started_at, ?2))),
+            \\       id, EXISTS(SELECT 1 FROM browser_events WHERE session_id = recent.id)
+            \\FROM recent
+            \\ORDER BY started_at DESC, id DESC
+            \\LIMIT ?4
         ;
         var stmt: ?*Sqlite3Stmt = null;
         var tail: ?[*:0]const u8 = null;
@@ -436,7 +468,7 @@ pub const Store = struct {
         const path_z = try toZ(&path_buf, app_path);
         if (sqlite.bind_text(stmt, 1, path_z.ptr, -1, @ptrFromInt(@as(usize, @bitCast(SQLITE_TRANSIENT)))) != SQLITE_OK) return error.SqliteBindFailed;
         if (sqlite.bind_int64(stmt, 2, since_ms) != SQLITE_OK) return error.SqliteBindFailed;
-        if (sqlite.bind_int64(stmt, 3, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
+        if (sqlite.bind_int64(stmt, 3, until_ms) != SQLITE_OK or sqlite.bind_int64(stmt, 4, @intCast(out.len)) != SQLITE_OK) return error.SqliteBindFailed;
 
         var count: usize = 0;
         while (count < out.len) {
@@ -543,20 +575,31 @@ test "weekly usage includes overlap and chart totals ignore the session list lim
 
     try std.testing.expectError(error.SqliteOpenFailed, Store.open(allocator, "."));
     const first = try store.startSession("editor.exe", "editor", 0);
-    try store.addDuration(first, 100, 100);
+    try store.saveCheckpoint(first, 100, 100);
+    // Retrying the same checkpoint must preserve the window totals.
+    try store.saveCheckpoint(first, 100, 100);
+    const old = try store.startSession("editor.exe", "editor", -100);
+    try store.saveCheckpoint(old, 190, 90);
     for (100..165) |started_at| {
         const start: i64 = @intCast(started_at);
         const session = try store.startSession("editor.exe", "editor", start);
-        try store.addDuration(session, 1, start + 1);
+        try store.saveCheckpoint(session, 1, start + 1);
     }
 
+    const future = try store.startSession("editor.exe", "editor", 166);
+    try store.saveCheckpoint(future, 20, 186);
     var apps: [1]AppTotal = undefined;
-    try std.testing.expectEqual(@as(usize, 1), try store.weeklyAppTotals(90, &apps));
+    try std.testing.expectEqual(@as(usize, 1), try store.weeklyAppTotals(90, 165, &apps));
     try std.testing.expectEqual(@as(i64, 75), apps[0].total_ms);
     var sessions: [60]SessionInfo = undefined;
-    try std.testing.expectEqual(sessions.len, try store.sessionsForApp("editor.exe", 90, &sessions));
-    try std.testing.expectEqual(@as(i64, 11), try store.appDurationInRange("editor.exe", 90, 101));
-    try std.testing.expectEqual(@as(i64, 64), try store.appDurationInRange("editor.exe", 101, 165));
+    try std.testing.expectEqual(sessions.len, try store.sessionsForApp("editor.exe", 90, 165, &sessions));
+    var ranges = [_]Store.ReportRange{
+        .{ .start_ms = 90, .end_ms = 101 },
+        .{ .start_ms = 101, .end_ms = 165 },
+    };
+    try store.appDurationsInRanges("editor.exe", &ranges);
+    try std.testing.expectEqual(@as(i64, 11), ranges[0].total_ms);
+    try std.testing.expectEqual(@as(i64, 64), ranges[1].total_ms);
 }
 
 test "browser events belong to sessions and repeated reports are deduplicated" {
@@ -580,7 +623,7 @@ test "browser events belong to sessions and repeated reports are deduplicated" {
     try std.testing.expectEqual(second, sqlite.column_int64(statement, 0));
     try std.testing.expectEqual(@as(i64, 1), sqlite.column_int64(statement, 1));
     try std.testing.expectEqual(SQLITE_DONE, sqlite.step(statement));
-    try store.addDuration(first, 9, 10);
+    try store.saveCheckpoint(first, 9, 10);
     var visits: [2]BrowserVisit = undefined;
     try std.testing.expectEqual(@as(usize, 2), try store.browserVisits(first, 2, 0, &visits));
     try std.testing.expectEqualStrings("https://example.test/one", visits[0].url());

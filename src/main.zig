@@ -45,18 +45,17 @@ const shell_scene: native_sdk.ShellConfig = .{ .windows = &shell_windows };
 const FOCUSED_APP_BUFFER_SIZE = 512;
 const idle_check_ms: u64 = 1_000;
 const idle_limit_ms: u32 = 5 * 60 * 1_000;
+const save_interval_ms: u64 = 10_000;
 const max_checkpoint_gap_ms: u64 = 5_000;
 
 pub const Msg = union(enum) {
     minimize_to_tray,
-    checkpoint: native_sdk.EffectTimer,
-    browser_poll: native_sdk.EffectTimer,
+    copy_pairing_token,
     select_app: i64,
     toggle_session: i64,
     open_visit: i64,
     previous_visits,
     next_visits,
-    pub const view_unbound = .{ "checkpoint", "browser_poll" };
 };
 
 pub const AppRow = struct {
@@ -115,16 +114,26 @@ pub const DayBar = struct {
     pub fn label(self: *const DayBar) []const u8 { return self.label_buf[0..self.label_len]; }
 };
 
+const SessionCheckpoint = struct {
+    id: i64,
+    duration_ms: i64 = 0,
+    ended_at_ms: i64,
+    last_saved_tick: u64,
+    dirty: bool = false,
+};
+
 pub const Model = struct {
     focused_app_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
     focused_app_len: usize = 0,
 
     store: ?store_mod.Store = null,
     receiver: ?browser_receiver.Receiver = null,
+    token_copy_status: enum { ready, copied, failed } = .ready,
     browser_port_text: [5]u8 = undefined,
     browser_port_len: usize = 0,
     /// Active session row id in SQLite, if any.
     session_id: ?i64 = null,
+    session_checkpoint: ?SessionCheckpoint = null,
     session_path_buf: [FOCUSED_APP_BUFFER_SIZE]u8 = undefined,
     session_path_len: usize = 0,
     last_tick_ms: i64 = 0,
@@ -176,6 +185,18 @@ pub const Model = struct {
         return if (model.receiver) |*receiver| &receiver.token else "Unavailable";
     }
 
+    pub fn canCopyToken(model: *const Model) bool {
+        return model.receiver != null;
+    }
+
+    pub fn tokenCopyFeedback(model: *const Model) []const u8 {
+        return switch (model.token_copy_status) {
+            .ready => "",
+            .copied => "Copied",
+            .failed => "Could not copy token",
+        };
+    }
+
     fn sessionPath(model: *const Model) []const u8 {
         return model.session_path_buf[0..model.session_path_len];
     }
@@ -206,7 +227,10 @@ pub const Model = struct {
 };
 
 const TrackerApp = native_sdk.UiApp(Model, Msg);
-const Effects = TrackerApp.Effects;
+const checkpoint_timer_id = 0x444f0001;
+const browser_timer_id = 0x444f0002;
+var dashboard_window: ?native_sdk.platform.WindowId = null;
+var hidden_resize: ?native_sdk.platform.GpuSurfaceResizeEvent = null;
 var foreground_model: ?*Model = null;
 var processing_foreground_event = false;
 
@@ -277,6 +301,27 @@ fn elapsedToCredit(previous_wall: i64, wall: i64, monotonic_elapsed: u64, idle_m
     return @max(0, elapsed - @as(i64, idle_ms -| idle_limit_ms));
 }
 
+fn flushCheckpoint(model: *Model, tick: u64) bool {
+    const checkpoint = if (model.session_checkpoint) |*value| value else return true;
+    if (!checkpoint.dirty) return true;
+    model.store.?.saveCheckpoint(checkpoint.id, checkpoint.duration_ms, checkpoint.ended_at_ms) catch |err| {
+        if (!model.storage_write_failed) std.log.err("Could not save focused time: {s}", .{@errorName(err)});
+        model.storage_write_failed = true;
+        return false;
+    };
+    checkpoint.last_saved_tick = tick;
+    checkpoint.dirty = false;
+    model.storage_write_failed = false;
+    return true;
+}
+
+fn closeSession(model: *Model, tick: u64) bool {
+    model.session_id = null;
+    if (!flushCheckpoint(model, tick)) return false;
+    model.session_checkpoint = null;
+    return true;
+}
+
 fn trackForeground(model: *Model, source: ForegroundSource) void {
     const tick = focused_app.tickMillis();
     const now_ms = nowMillisEpoch();
@@ -286,25 +331,26 @@ fn trackForeground(model: *Model, source: ForegroundSource) void {
     model.last_tick_ms = now_ms;
     model.last_checkpoint = tick;
 
-    if (model.session_id) |sid| {
-        if (previous_tick != null and idle_ms != null) {
-            const elapsed = elapsedToCredit(previous_wall, now_ms, tick - previous_tick.?, idle_ms.?);
-            if (elapsed > 0) {
-                model.store.?.addDuration(sid, elapsed, previous_wall + elapsed) catch |err| {
-                    std.log.err("Could not save focused time: {s}", .{@errorName(err)});
-                    model.storage_write_failed = true;
-                    model.session_id = null;
-                };
-            } else if (now_ms != previous_wall or tick != previous_tick.?) {
-                model.session_id = null;
-            }
+    // A failed final write must be retried before reusing the checkpoint for a new session.
+    if (model.session_id == null and model.session_checkpoint != null and !closeSession(model, tick)) return;
+
+    if (model.session_id != null and previous_tick != null and idle_ms != null) {
+        const elapsed = elapsedToCredit(previous_wall, now_ms, tick - previous_tick.?, idle_ms.?);
+        if (elapsed > 0) {
+            const checkpoint = &model.session_checkpoint.?;
+            checkpoint.duration_ms += elapsed;
+            checkpoint.ended_at_ms = previous_wall + elapsed;
+            checkpoint.dirty = true;
+            if (tick - checkpoint.last_saved_tick >= save_interval_ms) _ = flushCheckpoint(model, tick);
+        } else if (now_ms != previous_wall or tick != previous_tick.?) {
+            if (!closeSession(model, tick)) return;
         }
     }
 
     model.idle = if (idle_ms) |ms| ms >= idle_limit_ms else false;
     if (idle_ms == null or model.idle) {
-        model.session_id = null;
         model.focused_app_len = 0;
+        _ = closeSession(model, tick);
         return;
     }
     if (source == .checkpoint and model.session_id != null) return;
@@ -313,20 +359,25 @@ fn trackForeground(model: *Model, source: ForegroundSource) void {
         .changed => |window| focused_app.windowPath(window, &model.focused_app_buf),
         .checkpoint => focused_app.foregroundPath(&model.focused_app_buf),
     }) catch {
-        model.session_id = null;
         model.focused_app_len = 0;
+        _ = closeSession(model, tick);
         return;
     };
     model.focused_app_len = path.len;
     if (model.session_id != null and std.mem.eql(u8, model.sessionPath(), path)) return;
 
-    model.session_id = null;
+    if (!closeSession(model, tick)) return;
     if (model.store) |*store| {
         const name = store_mod.appNameFromPath(path);
         model.session_id = store.startSession(path, name, now_ms) catch |err| {
             std.log.err("Could not start a focus session: {s}", .{@errorName(err)});
             model.storage_write_failed = true;
             return;
+        };
+        model.session_checkpoint = .{
+            .id = model.session_id.?,
+            .ended_at_ms = now_ms,
+            .last_saved_tick = tick,
         };
         model.storage_write_failed = false;
         model.refresh_pending = true;
@@ -400,7 +451,7 @@ fn formatClock(buf: []u8, ms: i64) []const u8 {
 fn refreshAppList(model: *Model, now_ms: i64) void {
     const store = if (model.store) |*s| s else return;
     var totals: [MAX_APPS]store_mod.AppTotal = undefined;
-    const n = store.weeklyAppTotals(now_ms - WEEK_MS, &totals) catch |err| {
+    const n = store.weeklyAppTotals(now_ms - WEEK_MS, now_ms, &totals) catch |err| {
         std.debug.print("weeklyAppTotals failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -447,7 +498,7 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
 
     var infos: [MAX_SESSIONS]store_mod.SessionInfo = undefined;
     const since_ms = now_ms - WEEK_MS;
-    const n = store.sessionsForApp(model.selectedPath(), since_ms, &infos) catch |err| {
+    const n = store.sessionsForApp(model.selectedPath(), since_ms, now_ms, &infos) catch |err| {
         std.debug.print("sessionsForApp failed: {s}\n", .{@errorName(err)});
         return;
     };
@@ -467,17 +518,25 @@ fn refreshSessionsAndBars(model: *Model, now_ms: i64) void {
     }
     refreshVisits(model, since_ms);
 
-    // Chart totals include every matching session, including those outside the list limit.
+    // A seven-day UTC interval touches at most nine local dates, including a DST shift.
+    var ranges: [9]store_mod.Store.ReportRange = undefined;
+    var weekdays: [9]usize = undefined;
+    var range_count: usize = 0;
     var segment_start = since_ms;
     while (segment_start < now_ms) {
         const local_ms = localWallMillis(segment_start);
         const segment_end = localDayEnd(segment_start, now_ms, @divFloor(local_ms, DAY_MS));
-        const total = store.appDurationInRange(model.selectedPath(), segment_start, segment_end) catch |err| {
-            std.debug.print("appDurationInRange failed: {s}\n", .{@errorName(err)});
-            return;
-        };
-        day_totals[weekdayIndex(local_ms)] += total;
+        ranges[range_count] = .{ .start_ms = segment_start, .end_ms = segment_end };
+        weekdays[range_count] = weekdayIndex(local_ms);
+        range_count += 1;
         segment_start = segment_end;
+    }
+    store.appDurationsInRanges(model.selectedPath(), ranges[0..range_count]) catch |err| {
+        std.debug.print("appDurationsInRanges failed: {s}\n", .{@errorName(err)});
+        return;
+    };
+    for (ranges[0..range_count], weekdays[0..range_count]) |range, weekday| {
+        day_totals[weekday] += range.total_ms;
     }
 
     var max_total: i64 = 0;
@@ -556,17 +615,12 @@ pub fn update(model: *Model, msg: Msg) void {
         .open_visit => |id| {
             if (id >= 0 and @as(usize, @intCast(id)) < model.visit_count) openVisit(model.visit_rows[@intCast(id)].url);
         },
-        .browser_poll => |timer| if (timer.outcome == .fired) pollBrowserReceiver(model),
         .minimize_to_tray => tray.minimize(),
-        .checkpoint => |timer| {
-            if (timer.outcome != .fired) return;
-            trackForeground(model, .checkpoint);
-            const now_ms = model.last_tick_ms;
-            if (model.refresh_pending or @abs(now_ms - model.last_refresh_ms) >= 10_000) {
-                model.refresh_pending = false;
-                model.last_refresh_ms = now_ms;
-                refreshAppList(model, now_ms);
-            }
+        .copy_pairing_token => if (model.receiver) |*receiver| {
+            var token: [32:0]u16 = undefined;
+            for (receiver.token, 0..) |byte, i| token[i] = byte;
+            token[32] = 0;
+            model.token_copy_status = if (tray.copyText(&token)) .copied else .failed;
         },
         .select_app => |id| {
             if (id >= 0 and @as(usize, @intCast(id)) < model.apps_len) {
@@ -583,20 +637,65 @@ pub fn update(model: *Model, msg: Msg) void {
     }
 }
 
-pub fn init_fx(model: *Model, fx: *Effects) void {
-    _ = model;
-    fx.startTimer(.{
-        .key = 1,
-        .interval_ms = idle_check_ms,
-        .mode = .repeating,
-        .on_fire = Effects.timerMsg(.checkpoint),
-    });
-    fx.startTimer(.{
-        .key = 2,
-        .interval_ms = 100,
-        .mode = .repeating,
-        .on_fire = Effects.timerMsg(.browser_poll),
-    });
+fn appEvent(context: *anyopaque, runtime: *native_sdk.Runtime, event: native_sdk.Event) anyerror!void {
+    const app_state: *TrackerApp = @ptrCast(@alignCast(context));
+    const model = &app_state.model;
+    switch (event) {
+        .timer => |timer| switch (timer.id) {
+            checkpoint_timer_id => {
+                trackForeground(model, .checkpoint);
+                if (tray.isHidden()) return;
+                const window = dashboard_window orelse return;
+                const now_ms = model.last_tick_ms;
+                if (tray.takeRestored() or model.refresh_pending or @abs(now_ms - model.last_refresh_ms) >= 10_000) {
+                    model.refresh_pending = false;
+                    model.last_refresh_ms = now_ms;
+                    refreshAppList(model, now_ms);
+                    if (hidden_resize) |resize| {
+                        hidden_resize = null;
+                        try app_state.app().event_fn.?(context, runtime, .{ .gpu_surface_resized = resize });
+                    } else {
+                        try app_state.rebuild(runtime, window);
+                    }
+                    try runtime.options.platform.services.requestGpuSurfaceFrame(window, canvas_label);
+                }
+                return;
+            },
+            browser_timer_id => {
+                pollBrowserReceiver(model);
+                return;
+            },
+            else => {},
+        },
+        .gpu_surface_frame => |frame| {
+            if (tray.isHidden()) return;
+            if (dashboard_window == null) {
+                try runtime.options.platform.services.startTimer(checkpoint_timer_id, idle_check_ms * std.time.ns_per_ms, true);
+                errdefer runtime.options.platform.services.cancelTimer(checkpoint_timer_id) catch {};
+                try runtime.options.platform.services.startTimer(browser_timer_id, 100 * std.time.ns_per_ms, true);
+                dashboard_window = frame.window_id;
+            }
+        },
+        .gpu_surface_resized => |resize| if (tray.isHidden()) {
+            hidden_resize = resize;
+            hidden_resize.?.label = canvas_label;
+            return;
+        },
+        else => {},
+    }
+    try app_state.app().event_fn.?(context, runtime, event);
+}
+
+fn stopApp(context: *anyopaque, runtime: *native_sdk.Runtime) anyerror!void {
+    const app_state: *TrackerApp = @ptrCast(@alignCast(context));
+    if (dashboard_window != null) {
+        runtime.options.platform.services.cancelTimer(checkpoint_timer_id) catch {};
+        runtime.options.platform.services.cancelTimer(browser_timer_id) catch {};
+        dashboard_window = null;
+        hidden_resize = null;
+    }
+    _ = closeSession(&app_state.model, focused_app.tickMillis());
+    try app_state.app().stop_fn.?(context, runtime);
 }
 
 // ------------------------------------------------------------------- view
@@ -633,7 +732,6 @@ pub fn main(init: std.process.Init) !void {
         .name = "donitor",
         .scene = shell_scene,
         .canvas_label = canvas_label,
-        .init_fx = init_fx,
         .update = update,
         .sync = syncWindow,
         .markup = .{ .source = app_markup, .watch_path = "src/app.native", .io = init.io },
@@ -656,6 +754,7 @@ pub fn main(init: std.process.Init) !void {
     }
     defer {
         if (app_state.model.store) |*s| {
+            _ = closeSession(&app_state.model, focused_app.tickMillis());
             s.close(std.heap.page_allocator);
             app_state.model.store = null;
         }
@@ -683,7 +782,10 @@ pub fn main(init: std.process.Init) !void {
     pollBrowserReceiver(&app_state.model);
     app_state.model.last_refresh_ms = app_state.model.last_tick_ms;
     refreshAppList(&app_state.model, app_state.model.last_tick_ms);
-    try runner.runWithOptions(app_state.app(), .{
+    var app = app_state.app();
+    app.event_fn = appEvent;
+    app.stop_fn = stopApp;
+    try runner.runWithOptions(app, .{
         .app_name = "donitor",
         .window_title = "Donitor",
         .bundle_id = "dev.native_sdk.donitor",

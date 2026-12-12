@@ -10,9 +10,13 @@
     </column>
     <button on-press="minimize_to_tray">Minimize to tray</button>
   </row>
-  <row height="28" padding="4" gap="12" cross="center" background="surface">
+  <row height="40" padding="4" gap="12" cross="center" background="surface">
     <text size="sm" foreground="text_muted">Browser receiver port {browserPort}</text>
     <text size="sm" foreground="text_muted">Pairing token {browserToken}</text>
+    <if test="{canCopyToken}">
+      <button on-press="copy_pairing_token">Copy token</button>
+      <text size="sm" foreground="text_muted">{tokenCopyFeedback}</text>
+    </if>
   </row>
   <separator />
   <split grow="1" value="0.31">
